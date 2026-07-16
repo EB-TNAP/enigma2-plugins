@@ -307,7 +307,8 @@ class BlindscanUIMixin(object):
 			self.list.append(self.onlyUnknownTpsEntry)
 			self.list.append(getConfigListEntry(_("Don't scan lamedb transponders"), config.blindscan.lamedb,_('If you select "yes" the scan will only search transponders not listed in lamedb channel file')))
 			self.list.append(getConfigListEntry(_("Filter out adjacent satellites"), config.blindscan.filter_off_adjacent_satellites, _('When a neighbouring satellite is very strong this avoids searching transponders known to be coming from the neighbouring satellite.')))
-			self.list.append(getConfigListEntry(_("Verify satellite position after scan"), config.blindscan.verify_orbital_position, _('After the blind scan the strongest found transponders are tuned and the NIT broadcast by the satellite is read to confirm the dish really is pointing at the selected satellite. Recommended for motorised dishes, as DiSEqC rotors give no position feedback.')))
+			# TNAP: menu entry disabled, feature forced off via config default (see bsconfig.py). Keep code intact to re-enable later.
+			# self.list.append(getConfigListEntry(_("Verify satellite position after scan"), config.blindscan.verify_orbital_position, _('After the blind scan the strongest found transponders are tuned and the NIT broadcast by the satellite is read to confirm the dish really is pointing at the selected satellite. Recommended for motorised dishes, as DiSEqC rotors give no position feedback.')))
 			if BOX_MODEL.startswith("edision"):
 				self.list.append(getConfigListEntry(_("Scan MIS transponders"), config.blindscan.scan_mis, _('If you select "no" the scan will skip transponders that use Multiple Input Stream technology, which speeds up scanning in regions where these are not used.')))
 			self["config"].list = self.list
@@ -654,7 +655,7 @@ class BlindscanUIMixin(object):
 		config.blindscan.lamedb.value = False
 		config.blindscan.dont_scan_known_tps.value = False
 		config.blindscan.filter_off_adjacent_satellites.value = "0"
-		config.blindscan.verify_orbital_position.value = True
+		config.blindscan.verify_orbital_position.value = False  # TNAP: feature disabled, see bsconfig.py
 		
 		# Reset frequency values based on the current scan type
 		if self.is_Ku_band_scan:
