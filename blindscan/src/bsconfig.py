@@ -3,6 +3,7 @@ from . import _
 from enigma import eDVBFrontendParametersSatellite
 from Components.config import config, ConfigBoolean, ConfigInteger, ConfigSelection, ConfigSubsection, ConfigYesNo
 from Tools.Directories import fileExists
+from .bsdriver import supportsLowSymbolRate
 
 
 BOX_MODEL = "all"
@@ -147,6 +148,8 @@ defaults = {"search_type": "transponders",
 	"step_mhz_tbs5925": 10,
 	"polarization": str(eDVBFrontendParametersSatellite.Polarisation_CircularRight + 1), # "vertical and horizontal"
 	"start_symbol": 1,
+	"min_symrate_ksps": 350,
+	"low_sr_lock_seconds": 45,
 	"stop_symbol": 60,
 	"clearallservices": "no",
 	"onlyFTA": False,
@@ -184,7 +187,28 @@ config.blindscan.polarization = ConfigSelection(default=defaults["polarization"]
 	(str(eDVBFrontendParametersSatellite.Polarisation_CircularRight + 2), _("circular right and circular left")),
 	(str(eDVBFrontendParametersSatellite.Polarisation_CircularRight), _("circular right")),
 	(str(eDVBFrontendParametersSatellite.Polarisation_CircularLeft), _("circular left"))])
-config.blindscan.start_symbol = ConfigInteger(default=defaults["start_symbol"], limits=(0, 59))
+# TNAP: 0 means "let the driver's own symbol rate floor decide", which is the
+# only route to carriers below 1 MS/s. It requires a blindscan binary that
+# accepts --min=0 and a driver exposing a floor to fall back on, so the lower
+# limit is set from a live capability probe rather than a box-model list - see
+# bsdriver.supportsLowSymbolRate(). On hardware without it, 0 is not offered
+# and a value of 0 left over in a settings file is pulled back up to 1.
+_low_sr_capable = supportsLowSymbolRate()
+config.blindscan.start_symbol = ConfigInteger(default=defaults["start_symbol"], limits=(0 if _low_sr_capable else 1, 59))
+if not _low_sr_capable and config.blindscan.start_symbol.value < 1:
+	config.blindscan.start_symbol.value = 1
+
+# Shown only when start_symbol is 0. The floor handed to the driver: set it
+# below the narrowest carrier you expect, not just under it. Measured on
+# Galaxy 16, a 360 kS/s carrier was missed entirely at a floor of 350 and at
+# 300, and only detected at 200.
+config.blindscan.min_symrate_ksps = ConfigInteger(default=defaults["min_symrate_ksps"], limits=(100, 1000))
+
+# How long the driver may spend acquiring a sub-1 MS/s carrier. Capped at 55s
+# because eDVBFrontend's own calcLockTimeout() gives up at 60s for these
+# symbol rates - asking the driver for more than Enigma2 will wait achieves
+# nothing except a longer wait before the same failure.
+config.blindscan.low_sr_lock_seconds = ConfigInteger(default=defaults["low_sr_lock_seconds"], limits=(5, 55))
 config.blindscan.stop_symbol = ConfigInteger(default=defaults["stop_symbol"], limits=(2, 60))
 config.blindscan.clearallservices = ConfigSelection(default=defaults["clearallservices"], choices=[("no", _("no")), ("yes", _("yes")), ("yes_hold_feeds", _("yes (keep feeds)"))])
 config.blindscan.onlyFTA = ConfigYesNo(default=defaults["onlyFTA"])

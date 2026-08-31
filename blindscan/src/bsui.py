@@ -11,6 +11,7 @@ from time import time
 import os
 from . import bsconfig
 from .bsconfig import (BOX_MODEL, BOX_NAME, XML_BLINDSCAN_DIR, _unsupportedNims, Lastrotorposition)
+from .bsdriver import supportsLowSymbolRate
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebug
 
@@ -299,7 +300,20 @@ class BlindscanUIMixin(object):
 			if nim.description == 'TBS-5925':
 				self.list.append(getConfigListEntry(_("Scan Step in MHz(TBS5925)"), config.blindscan.step_mhz_tbs5925, _('Smaller steps takes longer but scan is more thorough')))
 			self.list.append(getConfigListEntry(_("Polarisation"), config.blindscan.polarization, _('The suggested polarisation for this satellite is "%s"') % (self.suggestedPolarisation)))
-			self.list.append(getConfigListEntry(_("Scan start symbolrate"), config.blindscan.start_symbol, _('Symbol rate values are in megasymbols; enter a value between 1 and 44')))
+			# TNAP: on hardware that supports it, 0 hands the symbol rate floor to
+			# the driver, which is the only way to reach carriers below 1 MS/s.
+			# The two entries that follow are meaningless at any other setting, so
+			# they only appear when it is selected rather than sitting in the list
+			# looking configurable.
+			if supportsLowSymbolRate():
+				start_symbol_help = _('Symbol rate values are in megasymbols; enter a value between 1 and 44, or 0 to search for low symbol rate carriers below 1 MS/s.')
+			else:
+				start_symbol_help = _('Symbol rate values are in megasymbols; enter a value between 1 and 44')
+			self.startSymbolEntry = getConfigListEntry(_("Scan start symbolrate"), config.blindscan.start_symbol, start_symbol_help)
+			self.list.append(self.startSymbolEntry)
+			if supportsLowSymbolRate() and config.blindscan.start_symbol.value == 0:
+				self.list.append(getConfigListEntry(_("Low symbol rate floor (kS/s)"), config.blindscan.min_symrate_ksps, _('The narrowest carrier the driver will look for. Set this below the narrowest carrier you expect, not just under it: a 360 kS/s carrier can be missed entirely at a floor of 300 and found at 200. Lower values make the scan considerably slower.')))
+				self.list.append(getConfigListEntry(_("Low symbol rate lock timeout (s)"), config.blindscan.low_sr_lock_seconds, _('How long to wait for a carrier below 1 MS/s to lock. These take far longer than normal transponders - 20 seconds is common and a minute happens. Too low and the transponder is found but never scanned; too high and unlockable ghosts slow the whole scan.')))
 			self.list.append(getConfigListEntry(_("Scan stop symbolrate"), config.blindscan.stop_symbol, _('Symbol rate values are in megasymbols; enter a value between 2 and 45')))
 			self.list.append(getConfigListEntry(_("Clear before scan"), config.blindscan.clearallservices, _('If you select "yes" all channels on the satellite being search will be deleted before starting the current search, yes (keep feeds) means the same but hold all feed services/transponders.')))
 			self.list.append(getConfigListEntry(_("Only free scan"), config.blindscan.onlyFTA, _('If you select "yes" the scan will only save channels that are not encrypted; "no" will find encrypted and non-encrypted channels.')))
@@ -331,7 +345,7 @@ class BlindscanUIMixin(object):
 			# (which sends the rotor DiSEqC goto) and sets orb_pos/orb_pos_now.
 			if not self.startDishMovingIfRotorSat():
 				print("[Blindscan][newConfig] startDishMovingIfRotorSat() returned False - no dish move / no tune issued")
-		if cur and (cur == self.tunerEntry or cur == self.satelliteEntry or cur == self.onlyUnknownTpsEntry or cur == self.userDefinedLnbInversionEntry or config.blindscan.motor_start.value == True):
+		if cur and (cur == self.tunerEntry or cur == self.satelliteEntry or cur == self.onlyUnknownTpsEntry or cur == self.userDefinedLnbInversionEntry or cur == getattr(self, "startSymbolEntry", None) or config.blindscan.motor_start.value == True):
 			self.createSetup()
 		self.setBlueText()
 		config.blindscan.motor_start.value = False
@@ -810,8 +824,11 @@ class BlindscanUIMixin(object):
 				return False
 			if not any(sat[0] == orb_pos for sat in rotorSatsForNim):
 				return False
-			if len(nimmanager.getTransponders(orb_pos)) < 1:
-				return False
+			# NOTE: deliberately no "does satellites.xml list a transponder for
+			# this position" check here. The dish move uses a synthetic
+			# activation carrier (see buildActivationTransponder), so an empty
+			# or wrong-band <sat> entry must not hide the "Start Dish Motor"
+			# entry - that is precisely the case where the user needs it.
 			return True
 		except Exception as e:
 			print("[Blindscan][isRotorSatSelected] error: %s" % str(e))
@@ -833,11 +850,20 @@ class BlindscanUIMixin(object):
 		if not rotorSat:
 			self.releaseFrontend() # stop dish if moving due to previous call
 			return False
-		tps = nimmanager.getTransponders(orb_pos)
-		if len(tps) < 1:
-			return False
-		# freq, sr, pol, fec, inv, orb, sys, mod, roll, pilot, MIS, pls_mode, pls_code, t2mi
-		transponder = (tps[0][1] // 1000, tps[0][2] // 1000, tps[0][3], tps[0][4], 2, orb_pos, tps[0][5], tps[0][6], tps[0][8], tps[0][9], eDVBFrontendParametersSatellite.No_Stream_Id_Filter, eDVBFrontendParametersSatellite.PLS_Gold, eDVBFrontendParametersSatellite.PLS_Default_Gold_Code, eDVBFrontendParametersSatellite.No_T2MI_PLP_Id, eDVBFrontendParametersSatellite.T2MI_Default_Pid)
+		# Previously this tuned nimmanager.getTransponders(orb_pos)[0] and bailed
+		# out entirely when satellites.xml had no transponders for the position.
+		# Both behaviours stopped the dish from moving:
+		#   - empty <sat> entry      -> returned False, no tune, no DiSEqC
+		#   - Ku entry, C-band LNB   -> canTune() in sec.cpp scored the LNB 0
+		#                               (IF out of fe_info.frequency_min/max),
+		#                               prepare() returned -1, tune() aborted
+		#                               before emitting any DiSEqC bytes
+		# Use the same synthetic, band-correct activation carrier the scan
+		# itself uses in prepareScanData(). SatBandCheck() resolves the LNB
+		# type from the tuner config, so this is always in range and the move
+		# no longer depends on satellites.xml content at all.
+		self.SatBandCheck()
+		transponder = self.buildActivationTransponder(orb_pos)
 		if not self.prepareFrontend():
 			print("[Blindscan][startDishMovingIfRotorSat] self.prepareFrontend() failed")
 			return False
@@ -907,8 +933,11 @@ class BlindscanUIMixin(object):
 	def OrbToStr(self, orbpos):
 		if orbpos > 1800:
 			orbpos = 3600 - orbpos
-			return "%d.%d\xc2\xb0 W" % (orbpos / 10, orbpos % 10)
-		return "%d.%d\xc2\xb0 E" % (orbpos / 10, orbpos % 10)
+			# \xc2\xb0 is the UTF-8 *byte pair* for U+00B0 and was correct under
+			# Python 2. In a Python 3 str it is two characters and renders as
+			# "A°". PositionerSetup's OrbToStr has the correct single \xb0.
+			return "%d.%d\xb0 W" % (orbpos / 10, orbpos % 10)
+		return "%d.%d\xb0 E" % (orbpos / 10, orbpos % 10)
 
 	def setDishOrbosValue(self):
 		if self.getRotorMovingState():

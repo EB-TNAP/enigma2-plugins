@@ -7,6 +7,7 @@ from Components.TuneTest import Tuner
 from Screens.MessageBox import MessageBox
 from time import time
 from . import bsconfig
+from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings
 from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold)
 from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
@@ -211,7 +212,81 @@ class BlindscanEngineMixin(object):
 		# Live elapsed-time stopwatch on the progress line, updated once per second.
 		self.elapsedTimer.start(1000)
 
-		self.runStep()
+		# Hold off the first step until the dish should have arrived. Later
+		# steps are all on the same satellite, so only step 1 can race the
+		# rotor. Without this the binary starts sweeping mid-swing and returns
+		# carriers from whatever the dish passed over.
+		settle_ms = self.getRotorSettleMs(cur_orb_pos)
+		if settle_ms > 0:
+			self.progress_base = _("Waiting for dish to reach position...")
+			self.stepTimer.start(settle_ms, True)
+		else:
+			self.runStep()
+
+	def getActivationFrequency(self, high_band=False):
+		"""Synthetic frequency guaranteed to fall inside the tuner IF window
+		for whichever LNB type is configured for the selected satellite.
+
+		SatBandCheck() has already resolved the LNB type from the *tuner
+		configuration* (currLnb.lof), so this never depends on satellites.xml
+		containing a transponder for the target position, and never risks
+		handing canTune() a frequency the configured LNB cannot reach.
+
+		This matters because eDVBSatelliteEquipmentControl::canTune()
+		(lib/dvb/sec.cpp) computes |frequency - LOF| and zeroes the LNB score
+		when the result falls outside fe_info.frequency_min/max. A zero score
+		makes prepare() return -1, eDVBFrontend::tune() aborts, and NO DiSEqC
+		bytes are ever emitted - so the rotor does not move at all. Handing it
+		a Ku frequency under a C-band LNB (or vice versa) is exactly that case.
+		"""
+		random_ku_band_low_tunable_freq = 11015  # used to activate the tuner
+		random_c_band_tunable_freq = 3400        # used to activate the tuner
+		random_c_band_5750_tunable_freq = 3600
+
+		if self.is_c_band_scan:
+			return random_c_band_tunable_freq
+		if self.is_c_band_5750_scan or self.is_c_band_bandstack_scan:
+			return random_c_band_5750_tunable_freq
+		if self.user_defined_lnb_scan:
+			return random_ku_band_low_tunable_freq + (self.user_defined_lnb_lo_freq - self.universal_lo_freq["low"])
+		if high_band:
+			return random_ku_band_low_tunable_freq + (self.universal_lo_freq["high"] - self.universal_lo_freq["low"])  # used to be 12515
+		return random_ku_band_low_tunable_freq
+
+	def getActivationPolarisation(self):
+		"""Polarisation for a dish-move-only tune.
+
+		Only the band-stacked C-band LNB cares: sec.cpp picks lof_lo (5150) on
+		V and lof_hi (5750) on H, so V keeps the synthetic 3600 MHz carrier at
+		a comfortable 1550 MHz IF instead of sitting exactly on the 2150 MHz
+		ceiling. Everywhere else polarisation only selects 13/18V, which is
+		irrelevant to a rotor goto.
+		"""
+		if self.is_c_band_bandstack_scan:
+			return eDVBFrontendParametersSatellite.Polarisation_Vertical
+		return eDVBFrontendParametersSatellite.Polarisation_Horizontal
+
+	def buildActivationTransponder(self, orb_pos, pol=None, high_band=False):
+		"""Tuner.tune() tuple that will move a rotor to orb_pos regardless of
+		what (if anything) satellites.xml lists for that position."""
+		if pol is None:
+			pol = self.getActivationPolarisation()
+		return (
+			self.getActivationFrequency(high_band=high_band),
+			0,  # symbolrate
+			pol,
+			eDVBFrontendParametersSatellite.FEC_Auto,
+			eDVBFrontendParametersSatellite.Inversion_Off,
+			orb_pos,
+			eDVBFrontendParametersSatellite.System_DVB_S,
+			eDVBFrontendParametersSatellite.Modulation_Auto,
+			eDVBFrontendParametersSatellite.RollOff_alpha_0_35,
+			eDVBFrontendParametersSatellite.Pilot_Off,
+			eDVBFrontendParametersSatellite.No_Stream_Id_Filter,
+			eDVBFrontendParametersSatellite.PLS_Gold,
+			eDVBFrontendParametersSatellite.PLS_Default_Gold_Code,
+			eDVBFrontendParametersSatellite.No_T2MI_PLP_Id,
+			eDVBFrontendParametersSatellite.T2MI_Default_Pid)
 
 	def prepareScanData(self, orb, pol, band, is_scan):
 		print("[Blindscan][prepareScanData] started")
@@ -233,25 +308,7 @@ class BlindscanEngineMixin(object):
 			print("[Blindscan][prepareScanData] self.prepareFrontend() failed (in prepareScanData)")
 			return False
 
-		random_ku_band_low_tunable_freq = 11015 # used to activate the tuner
-		random_c_band_tunable_freq = 3400 # used to activate the tuner
-		random_c_band_5750_tunable_freq = 3600
-
-		if self.is_c_band_scan:
-			tuning_frequency = random_c_band_tunable_freq
-		elif self.is_c_band_5750_scan:
-			tuning_frequency = random_c_band_5750_tunable_freq
-		elif self.is_c_band_bandstack_scan:
-			tuning_frequency = random_c_band_5750_tunable_freq
-######################
-
-		elif self.user_defined_lnb_scan:
-			tuning_frequency = random_ku_band_low_tunable_freq + (self.user_defined_lnb_lo_freq - self.universal_lo_freq["low"])
-		else:
-			if tab_hilow[band]: # high band
-				tuning_frequency = random_ku_band_low_tunable_freq + (self.universal_lo_freq["high"] - self.universal_lo_freq["low"]) #used to be 12515
-			else: # low band
-				tuning_frequency = random_ku_band_low_tunable_freq
+		tuning_frequency = self.getActivationFrequency(high_band=bool(tab_hilow[band]))
 
 		print("[Blindscan][prepareScanData] activation tune: freq=%d pol=%s orb=%s frontend=%r rotor_moving=%s" % (tuning_frequency, tab_pol[pol], str(orb[0]), self.frontend, eDVBSatelliteEquipmentControl.getInstance().isRotorMoving()))
 		self.tuner.tune(
@@ -339,6 +396,15 @@ class BlindscanEngineMixin(object):
 
 		not_support_text = _("It seems manufacturer does not support blind scan for this tuner.")
 		bin_name = getattr(self, 'binName', "")
+		# TNAP: push the low symbol rate knobs into the driver right before the
+		# scan runs. Applied per scan rather than at boot because these are the
+		# two values a user experiments with while chasing a particular carrier,
+		# and a setting that only takes effect after a reboot gets blamed for not
+		# working. No-op on hardware without the parameters.
+		if supportsLowSymbolRate() and config.blindscan.start_symbol.value == 0:
+			applied = applyLowSymbolRateSettings(config.blindscan.min_symrate_ksps.value, config.blindscan.low_sr_lock_seconds.value)
+			print("[Blindscan][engine] low symbol rate mode: %s" % (", ".join(applied) if applied else "no driver parameters written"))
+
 		try:
 			cmd, async_cmd, adjust_freq_override = build_scan_command(
 				tunername=tunername,
@@ -504,6 +570,62 @@ class BlindscanEngineMixin(object):
 		data_str = data_str.decode()
 		print("[Blindscan][blindscanContainerAvail]", data_str)
 		self.full_data = self.full_data + data_str
+
+	# --- rotor settle timing, borrowed from PositionerSetup (ui.py) ---------
+	# PositionerSetup does not trust isRotorMoving() either; it estimates the
+	# travel time from the LNB's configured turning speed and waits that long
+	# (see gotoXcalibration.move(): abs(delta)/turningspeed + 2*START_STOP_DELAY).
+	# Same numbers, same fallbacks, reused here so the scan binary is not
+	# launched while the dish is still swinging.
+	TURNING_START_STOP_DELAY = 1.600      # seconds, per rotor start and stop
+	DEFAULT_TURNINGSPEED_H = 2.3          # degrees/sec, PositionerSetup fallback
+	DEFAULT_TURNINGSPEED_V = 1.7          # degrees/sec, PositionerSetup fallback
+	MAX_ROTOR_SETTLE_MS = 120000          # hard ceiling, 2 minutes
+
+	def getTurningspeed(self, vertical=False):
+		"""Rotor turning speed in degrees/sec for the selected tuner's LNB."""
+		try:
+			nim = nimmanager.nim_slots[int(self.scan_nims.value)]
+			nimconfig = nim.config
+			if nimconfig.configMode.getValue() == "equal":
+				nimconfig = nimmanager.nim_slots[int(nimconfig.connectedTo.value)].config
+			if nimconfig.configMode.getValue() == "advanced":
+				lnbnum = int(nimconfig.advanced.sat[self.getOrbPos()].lnb.getValue())
+				if not lnbnum:
+					for allsats in range(3601, 3607):
+						lnbnum = int(nimconfig.advanced.sat[allsats].lnb.getValue())
+						if lnbnum:
+							break
+				src = nimconfig.advanced.lnb[lnbnum]
+			else:
+				src = nimconfig
+			speed = src.turningspeedV.float if vertical else src.turningspeedH.float
+		except Exception as e:
+			print("[Blindscan][getTurningspeed] falling back to defaults: %s" % str(e))
+			speed = self.DEFAULT_TURNINGSPEED_V if vertical else self.DEFAULT_TURNINGSPEED_H
+		return max(speed, 0.1)
+
+	def getRotorSettleMs(self, target_orb_pos):
+		"""Milliseconds to allow for the rotor to reach target_orb_pos.
+
+		Returns 0 when the tuner has no rotor, or when the last known position
+		already matches the target (nothing to wait for). positionDiff() comes
+		from TransponderFiltering and handles the 0/3600 wrap.
+		"""
+		try:
+			if len(nimmanager.getRotorSatListForNim(int(self.scan_nims.value))) < 1:
+				return 0
+			last = config.misc.lastrotorposition.value
+			if last == 9999 or last == target_orb_pos:
+				return 0
+			degrees = self.positionDiff(target_orb_pos, last) / 10.0
+			seconds = degrees / self.getTurningspeed() + 2 * self.TURNING_START_STOP_DELAY
+			settle = min(int(seconds * 1000), self.MAX_ROTOR_SETTLE_MS)
+			print("[Blindscan][getRotorSettleMs] %.1f degrees to travel, waiting %d ms" % (degrees, settle))
+			return settle
+		except Exception as e:
+			print("[Blindscan][getRotorSettleMs] error: %s" % str(e))
+			return 0
 
 	def runStep(self):
 		if self.scan_aborted:
