@@ -143,6 +143,19 @@ _unsupportedNims = ("Vuplus DVB-S NIM(7376 FBC)", "Vuplus DVB-S NIM(45308X FBC)"
 # blindscan-s2 supported tuners
 _blindscans2Nims = ('TBS-5925', 'DVBS2BOX', 'M88DS3103')
 
+# GigaBlue plug-and-play NIMs (SiLabs Si2183-family demod), e.g.
+# "GIGA DVB-S2X NIM (TS3L10)" in /proc/bus/nim_sockets. These are scanned with
+# gbbs, which drives the SiLabs firmware channel-seek engine inside GigaBlue's
+# dvb.ko through /dev/blindscan0 (ioctls 0x6e-0x72). The stock
+# gigablue_blindscan cannot scan them: it ignores the tuner index and always
+# peak-scans FBC tuner A. gbbs reports DVB-S, DVB-S2 and DVB-S2X, SR 1-45 MS/s.
+_gbbsNims = ('TS3L10', 'TS2L08')  # matched as substrings of nim.description
+GBBS_BIN = "/usr/bin/gbbs"
+
+
+def isGbbsNim(description):
+	return BOX_MODEL == "gigablue" and any(x in (description or "") for x in _gbbsNims)
+
 defaults = {"search_type": "transponders",
 	"user_defined_lnb_inversion": False,
 	"step_mhz_tbs5925": 10,

@@ -5,11 +5,11 @@ from Components.config import config
 from Components.NimManager import nimmanager
 from Components.TuneTest import Tuner
 from Screens.MessageBox import MessageBox
-from time import time
+from time import time, strftime
 from . import bsconfig
 from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings
-from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS,
-                       _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold)
+from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
+                       _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
 from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebugException
@@ -183,6 +183,7 @@ class BlindscanEngineMixin(object):
 				return
 
 		self.full_data = ""
+		self.resetGbbsState()
 		self.total_list = []
 		for x in tmp_list:
 			for y in tmp_pol:
@@ -331,7 +332,12 @@ class BlindscanEngineMixin(object):
 
 		nim = nimmanager.nim_slots[self.feid]
 		tunername = nim.description
-		if tunername not in _blindscans2Nims and self.getNimSocket(self.feid) < 0:
+		# gbbs needs no i2c bus number, and ScanNimsocket() cannot parse
+		# "GIGA DVB-S2X NIM (TS3L10)" anyway (it yields an empty name, so the
+		# socket never gets an i2c entry and the scan would stop right here).
+		self.gbbs_scan = isGbbsNim(tunername)
+		self.gbbs_partial = ""
+		if tunername not in _blindscans2Nims and not self.gbbs_scan and self.getNimSocket(self.feid) < 0:
 			print("[Blindscan][prepareScanData] can't find i2c number!!")
 			return
 
@@ -480,72 +486,17 @@ class BlindscanEngineMixin(object):
 			return
 		lines = self.full_data.split('\n')
 		self.full_data = "" # Clear this string so we don't get duplicates on subsequent runs
+		# The live (per-hit) gbbs entries were display-only; the authoritative
+		# parse of the whole step happens below.
+		self.dropGbbsPending()
 		for line in lines:
 			data = line.split()
 			print("[Blindscan][blindscanContainerClose] cnt:", len(data), ", data:", data)
-			if len(data) >= 10: # and self.dataIsGood(data):
-				if data[0] == 'OK':
-					parm = eDVBFrontendParametersSatellite()
-					sys = {"DVB-S": parm.System_DVB_S,
-						"DVB-S2": parm.System_DVB_S2,
-						"DVB-S2X": parm.System_DVB_S2}
-					qam = {"QPSK": parm.Modulation_QPSK,
-						"8PSK": parm.Modulation_8PSK,
-						"16APSK": parm.Modulation_16APSK,
-						"32APSK": parm.Modulation_32APSK}
-					inv = {"INVERSION_OFF": parm.Inversion_Off,
-						"INVERSION_ON": parm.Inversion_On,
-						"INVERSION_AUTO": parm.Inversion_Unknown}
-					fec = {"FEC_AUTO": parm.FEC_Auto,
-						"FEC_1_2": parm.FEC_1_2,
-						"FEC_2_3": parm.FEC_2_3,
-						"FEC_3_4": parm.FEC_3_4,
-						"FEC_4_5": parm.FEC_4_5,
-						"FEC_5_6": parm.FEC_5_6,
-						"FEC_7_8": parm.FEC_7_8,
-						"FEC_8_9": parm.FEC_8_9,
-						"FEC_3_5": parm.FEC_3_5,
-						"FEC_9_10": parm.FEC_9_10,
-						"FEC_NONE": parm.FEC_None}
-					roll = {"ROLLOFF_20": parm.RollOff_alpha_0_20,
-						"ROLLOFF_25": parm.RollOff_alpha_0_25,
-						"ROLLOFF_35": parm.RollOff_alpha_0_35,
-						"ROLLOFF_AUTO": parm.RollOff_auto}
-					pilot = {"PILOT_ON": parm.Pilot_On,
-						"PILOT_OFF": parm.Pilot_Off,
-						"PILOT_AUTO": parm.Pilot_Unknown}
-					pol = {"HORIZONTAL": parm.Polarisation_Horizontal,
-						"CIRCULARRIGHT": parm.Polarisation_CircularRight,
-						"CIRCULARLEFT": parm.Polarisation_CircularLeft,
-						"VERTICAL": parm.Polarisation_Vertical}
-					parm.orbital_position = self.orb_position
-					parm.polarisation = pol[data[1]]
-					parm.frequency = int(data[2])
-					parm.symbol_rate = int(data[3])
-					parm.system = sys[data[4]]
-					parm.inversion = inv[data[5]]
-					parm.pilot = pilot[data[6]]
-					parm.fec = fec.get(data[7], eDVBFrontendParametersSatellite.FEC_Auto)
-					parm.modulation = qam[data[8]]
-					parm.rolloff = roll[data[9]]
-					if parm.system == parm.System_DVB_S:
-						data = data[:10] # "DVB-S" does not support MIS/PLS or T2MI so remove any values from the output of the binary file
-					parm.pls_mode = getMisPlsValue(data, 10, eDVBFrontendParametersSatellite.PLS_Gold)
-					parm.is_id = getMisPlsValue(data, 11, eDVBFrontendParametersSatellite.No_Stream_Id_Filter)
-					parm.pls_code = getMisPlsValue(data, 12, 0)
-					if hasattr(parm, "t2mi_plp_id"):
-						parm.t2mi_plp_id = getMisPlsValue(data, 13, eDVBFrontendParametersSatellite.No_T2MI_PLP_Id)
-					if hasattr(parm, "t2mi_pid"):
-						parm.t2mi_pid = getMisPlsValue(data, 14, eDVBFrontendParametersSatellite.T2MI_Default_Pid)
-					# when blindscan returns 0,0,0 then use defaults...
-					if parm.pls_mode == parm.is_id == parm.pls_code == 0:
-						parm.pls_mode = eDVBFrontendParametersSatellite.PLS_Gold
-						parm.is_id = eDVBFrontendParametersSatellite.No_Stream_Id_Filter
-					# when blindscan returns root then switch to gold
-					if parm.pls_mode == eDVBFrontendParametersSatellite.PLS_Root:
-						parm.pls_mode = eDVBFrontendParametersSatellite.PLS_Gold
-						parm.pls_code = root2gold(parm.pls_code)
-					self.tmp_tplist.append(parm)
+			parm = self._parseResultLine(data)
+			if parm is not None:
+				self.tmp_tplist.append(parm)
+				if self.gbbs_scan:
+					self.logGbbsTransponder(parm, data)
 		# Interim found-transponder list, refreshed after each step completes.
 		# Shown in amber to signal the scan is still running (not the final result).
 		if self.panel:
@@ -570,6 +521,169 @@ class BlindscanEngineMixin(object):
 		data_str = data_str.decode()
 		print("[Blindscan][blindscanContainerAvail]", data_str)
 		self.full_data = self.full_data + data_str
+		if getattr(self, "gbbs_scan", False):
+			self.gbbsLiveUpdate(data_str)
+
+	def _parseResultLine(self, data):
+		"""One 'OK ...' line from a blindscan binary -> transponder, or None.
+		Carriers reported as DVB-S2X are tuned as DVB-S2 (enigma2 has no S2X
+		system value) but remembered in self.gbbs_s2x so the S2X identity is
+		kept for the on-screen lists and the /tmp transponder files."""
+		if len(data) < 10 or data[0] != 'OK': # and self.dataIsGood(data):
+			return None
+		parm = eDVBFrontendParametersSatellite()
+		sys = {"DVB-S": parm.System_DVB_S,
+			"DVB-S2": parm.System_DVB_S2,
+			"DVB-S2X": parm.System_DVB_S2}
+		qam = {"QPSK": parm.Modulation_QPSK,
+			"8PSK": parm.Modulation_8PSK,
+			"16APSK": parm.Modulation_16APSK,
+			"32APSK": parm.Modulation_32APSK}
+		inv = {"INVERSION_OFF": parm.Inversion_Off,
+			"INVERSION_ON": parm.Inversion_On,
+			"INVERSION_AUTO": parm.Inversion_Unknown}
+		fec = {"FEC_AUTO": parm.FEC_Auto,
+			"FEC_1_2": parm.FEC_1_2,
+			"FEC_2_3": parm.FEC_2_3,
+			"FEC_3_4": parm.FEC_3_4,
+			"FEC_4_5": parm.FEC_4_5,
+			"FEC_5_6": parm.FEC_5_6,
+			"FEC_7_8": parm.FEC_7_8,
+			"FEC_8_9": parm.FEC_8_9,
+			"FEC_3_5": parm.FEC_3_5,
+			"FEC_9_10": parm.FEC_9_10,
+			"FEC_NONE": parm.FEC_None}
+		roll = {"ROLLOFF_20": parm.RollOff_alpha_0_20,
+			"ROLLOFF_25": parm.RollOff_alpha_0_25,
+			"ROLLOFF_35": parm.RollOff_alpha_0_35,
+			"ROLLOFF_AUTO": parm.RollOff_auto}
+		pilot = {"PILOT_ON": parm.Pilot_On,
+			"PILOT_OFF": parm.Pilot_Off,
+			"PILOT_AUTO": parm.Pilot_Unknown}
+		pol = {"HORIZONTAL": parm.Polarisation_Horizontal,
+			"CIRCULARRIGHT": parm.Polarisation_CircularRight,
+			"CIRCULARLEFT": parm.Polarisation_CircularLeft,
+			"VERTICAL": parm.Polarisation_Vertical}
+		try:
+			parm.orbital_position = self.orb_position
+			parm.polarisation = pol[data[1]]
+			parm.frequency = int(data[2])
+			parm.symbol_rate = int(data[3])
+			parm.system = sys[data[4]]
+			parm.inversion = inv[data[5]]
+			parm.pilot = pilot[data[6]]
+			parm.fec = fec.get(data[7], eDVBFrontendParametersSatellite.FEC_Auto)
+			parm.modulation = qam[data[8]]
+			parm.rolloff = roll[data[9]]
+		except (KeyError, ValueError) as e:
+			print("[Blindscan][_parseResultLine] unparsable line %s: %s" % (data, str(e)))
+			return None
+		if parm.system == parm.System_DVB_S:
+			data = data[:10] # "DVB-S" does not support MIS/PLS or T2MI so remove any values from the output of the binary file
+		parm.pls_mode = getMisPlsValue(data, 10, eDVBFrontendParametersSatellite.PLS_Gold)
+		parm.is_id = getMisPlsValue(data, 11, eDVBFrontendParametersSatellite.No_Stream_Id_Filter)
+		parm.pls_code = getMisPlsValue(data, 12, 0)
+		if hasattr(parm, "t2mi_plp_id"):
+			parm.t2mi_plp_id = getMisPlsValue(data, 13, eDVBFrontendParametersSatellite.No_T2MI_PLP_Id)
+		if hasattr(parm, "t2mi_pid"):
+			parm.t2mi_pid = getMisPlsValue(data, 14, eDVBFrontendParametersSatellite.T2MI_Default_Pid)
+		# when blindscan returns 0,0,0 then use defaults...
+		if parm.pls_mode == parm.is_id == parm.pls_code == 0:
+			parm.pls_mode = eDVBFrontendParametersSatellite.PLS_Gold
+			parm.is_id = eDVBFrontendParametersSatellite.No_Stream_Id_Filter
+		# when blindscan returns root then switch to gold
+		if parm.pls_mode == eDVBFrontendParametersSatellite.PLS_Root:
+			parm.pls_mode = eDVBFrontendParametersSatellite.PLS_Gold
+			parm.pls_code = root2gold(parm.pls_code)
+		if data[4] == "DVB-S2X":
+			if not hasattr(self, "gbbs_s2x"):
+				self.gbbs_s2x = {}
+			self.gbbs_s2x[id(parm)] = parm  # value keeps the object alive so its id() is never reused
+		return parm
+
+	# --- GigaBlue plug-and-play tuners (gbbs) --------------------------------
+	# gbbs reports each carrier the moment the SiLabs seek locks it, so the
+	# "found so far" panel is refreshed per hit instead of per scan step, and
+	# every carrier (with its DVB-S2X identity) is written to a /tmp file.
+
+	def resetGbbsState(self):
+		self.gbbs_scan = False
+		self.gbbs_partial = ""
+		self.gbbs_pending = []   # live, display-only parms for the running step
+		self.gbbs_s2x = {}       # id(parm) -> parm, for carriers reported as DVB-S2X
+		self.gbbs_log = []       # every carrier gbbs reported, before any filtering
+		self.gbbs_log_file = None
+
+	def isS2X(self, parm):
+		return id(parm) in getattr(self, "gbbs_s2x", {})
+
+	def dropGbbsPending(self):
+		for p in getattr(self, "gbbs_pending", []):
+			getattr(self, "gbbs_s2x", {}).pop(id(p), None)
+		self.gbbs_pending = []
+		self.gbbs_partial = ""
+
+	def gbbsLiveUpdate(self, text):
+		lines = (self.gbbs_partial + text).split('\n')
+		self.gbbs_partial = lines.pop()  # keep an unterminated line for the next chunk
+		added = False
+		for line in lines:
+			parm = self._parseResultLine(line.split())
+			if parm is not None:
+				self.gbbs_pending.append(parm)
+				added = True
+		if added and self.panel:
+			try:
+				self.panel["found"].setText(self._formatFoundList(self.gbbs_pending))
+			except Exception as e:
+				print("[Blindscan][gbbsLiveUpdate] %s" % str(e))
+
+	def logGbbsTransponder(self, parm, data):
+		# Captured at parse time, i.e. before the known/duplicate/adjacent filters,
+		# with the same display conversion (C-band / user LNB / circular) as the panel.
+		fec = data[7][4:].replace("_", "/") if data[7].startswith("FEC_") else data[7]
+		isi = ""
+		if parm.is_id > eDVBFrontendParametersSatellite.No_Stream_Id_Filter:
+			isi = "%d" % parm.is_id
+		polmap = {eDVBFrontendParametersSatellite.Polarisation_Horizontal: "H",
+			eDVBFrontendParametersSatellite.Polarisation_Vertical: "V",
+			eDVBFrontendParametersSatellite.Polarisation_CircularLeft: "L",
+			eDVBFrontendParametersSatellite.Polarisation_CircularRight: "R"}
+		self.gbbs_log.append((self._displayFrequency(parm), polmap.get(self._displayPolarisation(parm), "?"),
+			parm.symbol_rate, data[4], data[8], fec, isi))
+
+	def writeGbbsLog(self):
+		if not getattr(self, "gbbs_log", None):
+			return None
+		pos = self.orb_position
+		if pos > 1800:
+			pos -= 3600
+		pos_name = "%.1f%s" % (abs(pos) / 10.0, "W" if pos < 0 else "E")
+		location = "%s/gbbs_%s_%s.txt" % (XML_BLINDSCAN_DIR, pos_name, strftime("%d-%m-%Y_%H-%M-%S"))
+		tuner = nimmanager.nim_slots[self.feid].friendly_full_description
+		n_s2x = len([x for x in self.gbbs_log if x[3] == "DVB-S2X"])
+		out = []
+		out.append("# GigaBlue plug-and-play tuner blindscan (gbbs / SiLabs firmware seek)\n")
+		out.append("# %s\n" % strftime("%A, %d %B %Y, %H:%M:%S"))
+		out.append("# Box: %s   Tuner: %s\n" % (BOX_NAME, tuner))
+		out.append("# Satellite: %s (%s)\n" % (self.sat_name, pos_name))
+		out.append("# Range: %d - %d MHz   Symbol rate: %d - %d MS/s   Scan time: %d:%02d\n" % (
+			self.start_freq, self.end_freq, max(1, config.blindscan.start_symbol.value), config.blindscan.stop_symbol.value,
+			int(time() - self.start_time) // 60, int(time() - self.start_time) % 60))
+		out.append("# %d carriers found, %d of them DVB-S2X. Every carrier the tuner locked is listed,\n" % (len(self.gbbs_log), n_s2x))
+		out.append("# before the known/duplicate/adjacent-satellite filters. Frequencies are to the nearest MHz.\n")
+		out.append("# DVB-S2X carriers are tuned and scanned as DVB-S2 by enigma2.\n#\n")
+		out.append("# %-10s %-3s %-9s %-8s %-7s %-5s %s\n" % ("Freq(MHz)", "Pol", "SR(kS/s)", "System", "Mod", "FEC", "ISI"))
+		for f, p, sr, sysname, mod, fec, isi in sorted(self.gbbs_log, key=lambda x: (x[0], x[1], x[6])):
+			out.append("  %-10d %-3s %-9d %-8s %-7s %-5s %s\n" % (f // 1000, p, sr // 1000, sysname, mod, fec, isi))
+		try:
+			with open(location, "w") as fd:
+				fd.writelines(out)
+		except Exception as e:
+			print("[Blindscan][writeGbbsLog] cannot write %s: %s" % (location, str(e)))
+			return None
+		print("[Blindscan][writeGbbsLog] %d carriers written to %s" % (len(self.gbbs_log), location))
+		return location
 
 	# --- rotor settle timing, borrowed from PositionerSetup (ui.py) ---------
 	# PositionerSetup does not trust isRotorMoving() either; it estimates the
@@ -701,6 +815,13 @@ class BlindscanEngineMixin(object):
 		# Record whether the binary produced any raw results before filtering.
 		self._had_raw_results = bool(self.tmp_tplist)
 
+		# GigaBlue plug-and-play tuners: keep every carrier gbbs found, with its
+		# DVB-S2X identity, in /tmp before the filters below thin the list.
+		if getattr(self, "gbbs_log", None):
+			self.gbbs_log_file = self.writeGbbsLog()
+			if self.gbbs_log_file:
+				self.ident_note += _("\nAll carriers incl. DVB-S2X: %s") % self.gbbs_log_file
+
 		if self._had_raw_results:
 			self.tmp_tplist = self.correctBugsCausedByDriver(self.tmp_tplist)
 
@@ -757,6 +878,8 @@ class BlindscanEngineMixin(object):
 				msg = _("No new transponders found! \n\nOnly transponders already listed in satellites.xml \nhave been found for those search parameters!")
 			if config.blindscan.lamedb.value:
 				msg = _("No new transponders found! \n\nOnly transponders already listed in lamedb channel file \nhave been found for those search parameters!")
+			if getattr(self, "gbbs_log_file", None):
+				msg += _("\n\nAll carriers found (incl. DVB-S2X) are listed in %s") % self.gbbs_log_file
 			self.session.openWithCallback(self.callbackNone, MessageBox, msg, MessageBox.TYPE_INFO, timeout=60)
 		else:
 			msg = _("No transponders were found for those search parameters!")

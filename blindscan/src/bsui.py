@@ -35,6 +35,10 @@ class BlindscanUIMixin(object):
 	def changedEntry(self):
 		for x in self.onChangedEntry:
 			x()
+		# ConfigListScreen calls this after every key, digits included, so the
+		# low symbol rate entries follow "Scan start symbolrate" immediately.
+		if hasattr(self, "lowSrRefreshTimer"):
+			self.startSymbolChanged()
 
 	def getCurrentEntry(self):
 		return self["config"].getCurrent() and self["config"].getCurrent()[0] or ""
@@ -311,7 +315,8 @@ class BlindscanUIMixin(object):
 				start_symbol_help = _('Symbol rate values are in megasymbols; enter a value between 1 and 44')
 			self.startSymbolEntry = getConfigListEntry(_("Scan start symbolrate"), config.blindscan.start_symbol, start_symbol_help)
 			self.list.append(self.startSymbolEntry)
-			if supportsLowSymbolRate() and config.blindscan.start_symbol.value == 0:
+			self._lowSrShown = self.lowSrEntriesWanted()
+			if self._lowSrShown:
 				self.list.append(getConfigListEntry(_("Low symbol rate floor (kS/s)"), config.blindscan.min_symrate_ksps, _('The narrowest carrier the driver will look for. Set this below the narrowest carrier you expect, not just under it: a 360 kS/s carrier can be missed entirely at a floor of 300 and found at 200. Lower values make the scan considerably slower.')))
 				self.list.append(getConfigListEntry(_("Low symbol rate lock timeout (s)"), config.blindscan.low_sr_lock_seconds, _('How long to wait for a carrier below 1 MS/s to lock. These take far longer than normal transponders - 20 seconds is common and a minute happens. Too low and the transponder is found but never scanned; too high and unlockable ghosts slow the whole scan.')))
 			self.list.append(getConfigListEntry(_("Scan stop symbolrate"), config.blindscan.stop_symbol, _('Symbol rate values are in megasymbols; enter a value between 2 and 45')))
@@ -350,6 +355,51 @@ class BlindscanUIMixin(object):
 		self.setBlueText()
 		config.blindscan.motor_start.value = False
 		self.getSignalLock()
+
+	# TNAP: "Scan start symbolrate" is a number field, so it is edited with the
+	# digit keys, and digit entry never reaches keyLeft()/keyRight() - the only
+	# places that rebuilt the list. Typing 0 therefore did not show the "Low
+	# symbol rate floor / lock timeout" entries until the screen was reopened.
+	# A config notifier catches every change, however it was made, and rebuilds
+	# the list only when the low symbol rate entries actually need to appear or
+	# disappear. The rebuild is deferred with an eTimer so it runs after the key
+	# handler that changed the value has returned, on the enigma2 main thread.
+
+	def lowSrEntriesWanted(self):
+		return supportsLowSymbolRate() and config.blindscan.start_symbol.value == 0
+
+	def startSymbolChanged(self, configElement=None):
+		if getattr(self, "_lowSrShown", None) is None:
+			return  # list not built yet
+		if self.lowSrEntriesWanted() != self._lowSrShown:
+			self.lowSrRefreshTimer.start(10, True)
+
+	def lowSrRefresh(self):
+		if self.lowSrEntriesWanted() == getattr(self, "_lowSrShown", None):
+			return
+		self.createSetup()
+		# keep the cursor on "Scan start symbolrate" so editing can continue
+		for index, entry in enumerate(self["config"].list):
+			if len(entry) > 1 and entry[1] is config.blindscan.start_symbol:
+				try:
+					self["config"].setCurrentIndex(index)
+				except Exception:
+					try:
+						self["config"].instance.moveSelectionTo(index)
+					except Exception:
+						pass
+				break
+		self.setBlueText()
+
+	def removeStartSymbolNotifier(self):
+		try:
+			self.lowSrRefreshTimer.stop()
+		except Exception:
+			pass
+		try:
+			config.blindscan.start_symbol.removeNotifier(self.startSymbolChanged)
+		except Exception:
+			pass
 
 	def saveFrequencyValues(self):
 		# Save the current frequency values to the config
@@ -605,7 +655,8 @@ class BlindscanUIMixin(object):
 				p.Modulation_8PSK: "8PSK",
 				p.Modulation_16APSK: "16APSK",
 				p.Modulation_32APSK: "32APSK"}
-			tp_str = "%g%s %d FEC %s %s %s" % (p.frequency / 1000.0, pol.get(p.polarisation, ""), p.symbol_rate // 1000, fec.get(p.fec, ""), sys.get(p.system, ""), qam.get(p.modulation, ""))
+			sysname = "DVB-S2X" if self.isS2X(p) else sys.get(p.system, "")
+			tp_str = "%g%s %d FEC %s %s %s" % (p.frequency / 1000.0, pol.get(p.polarisation, ""), p.symbol_rate // 1000, fec.get(p.fec, ""), sysname, qam.get(p.modulation, ""))
 			if p.is_id > eDVBFrontendParametersSatellite.No_Stream_Id_Filter:
 				tp_str += " MIS %d" % p.is_id
 			if p.pls_code > 0:

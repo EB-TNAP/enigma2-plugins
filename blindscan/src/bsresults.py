@@ -60,9 +60,10 @@ class BlindscanResultsMixin:
 				pol = eDVBFrontendParametersSatellite.Polarisation_CircularRight
 		return pol
 
-	def _formatFoundList(self):
+	def _formatFoundList(self, pending=()):
 		# Render the transponders found so far for the interim (amber) panel.
 		# Display-only: sorted by *display* frequency without mutating self.tmp_tplist.
+		# pending: carriers of the step still running (gbbs reports them live).
 		polmap = {eDVBFrontendParametersSatellite.Polarisation_Horizontal: "H",
 			eDVBFrontendParametersSatellite.Polarisation_CircularRight: "R",
 			eDVBFrontendParametersSatellite.Polarisation_CircularLeft: "L",
@@ -73,14 +74,16 @@ class BlindscanResultsMixin:
 			eDVBFrontendParametersSatellite.Modulation_8PSK: "8PSK",
 			eDVBFrontendParametersSatellite.Modulation_16APSK: "16APSK",
 			eDVBFrontendParametersSatellite.Modulation_32APSK: "32APSK"}
-		if not self.tmp_tplist:
+		found = list(self.tmp_tplist) + list(pending)
+		if not found:
 			return _("Scanning... no transponders found yet.")
-		header = _("Found so far (scan still running): %d\n\n") % len(self.tmp_tplist)
+		header = _("Found so far (scan still running): %d\n\n") % len(found)
 		lines = []
-		for p in sorted(self.tmp_tplist, key=lambda tp: self._displayFrequency(tp)):
+		for p in sorted(found, key=lambda tp: self._displayFrequency(tp)):
 			disp_freq = self._displayFrequency(p)
 			disp_pol = self._displayPolarisation(p)
-			line = "%g%s %d %s %s" % (disp_freq / 1000.0, polmap.get(disp_pol, ""), p.symbol_rate // 1000, sysmap.get(p.system, ""), qammap.get(p.modulation, ""))
+			sysname = "DVB-S2X" if self.isS2X(p) else sysmap.get(p.system, "")
+			line = "%g%s %d %s %s" % (disp_freq / 1000.0, polmap.get(disp_pol, ""), p.symbol_rate // 1000, sysname, qammap.get(p.modulation, ""))
 			if p.is_id > eDVBFrontendParametersSatellite.No_Stream_Id_Filter:
 				line += " MIS %d" % p.is_id
 			if p.pls_code > 0:
@@ -271,7 +274,9 @@ class BlindscanResultsMixin:
 				tmp_tp.append('t2mi_plp_id="%d"' % tp.t2mi_plp_id)
 				if hasattr(tp, "t2mi_pid") and tp.t2mi_plp_id < eDVBFrontendParametersSatellite.T2MI_Default_Pid:
 					tmp_tp.append('t2mi_pid="%d"' % tp.t2mi_pid)
-			tmp_tp.append('/>\n')
+			# enigma2 has no DVB-S2X system value: tuned as DVB-S2 (system="1"),
+			# but keep what the tuner actually reported for the operator.
+			tmp_tp.append('/> <!-- DVB-S2X -->\n' if self.isS2X(tp) else '/>\n')
 			xml.append(' '.join(tmp_tp))
 		xml.append('	</sat>\n')
 		xml.append('</satellites>\n')

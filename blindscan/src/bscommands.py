@@ -1,5 +1,5 @@
 from __future__ import print_function
-from .bsconfig import (BOX_MODEL, BOX_NAME, _blindscans2Nims, getAdapterFrontend)
+from .bsconfig import (BOX_MODEL, BOX_NAME, _blindscans2Nims, getAdapterFrontend, isGbbsNim, GBBS_BIN)
 import os
 
 
@@ -117,6 +117,16 @@ def build_scan_command(tunername, bin_name,
             cmd = "octagon-blindscan %d %d %d %d %d %d %d %d %d 2100" % (temp_start_int_freq, temp_end_int_freq, start_symbol, stop_symbol, tab_pol[pol], tab_hilow[band], feid, nim_socket, is_c_band_scan)
         else:
             raise _ToolNotFound(tools)
+    elif isGbbsNim(tunername):
+        # GigaBlue plug-and-play NIM (TS3L10/TS2L08): gbbs, SiLabs firmware seek.
+        #   gbbs start_if end_if sr_min sr_max pol(0=H,1=V) band(0=low,1=high) feid
+        # Output uses the vuplus_blindscan line format with the universal LO
+        # added, so C-band / user LNB conversion in bsresults works unchanged.
+        # SR floor is 1 MS/s (start_symbol 0 is an AVL-driver feature only).
+        if os.path.exists(GBBS_BIN):
+            cmd = "%s %d %d %d %d %d %d %d" % (GBBS_BIN, temp_start_int_freq, temp_end_int_freq, max(1, start_symbol), stop_symbol, tab_pol[pol], tab_hilow[band], feid)
+        else:
+            raise _ToolNotFound(GBBS_BIN)
     elif BOX_MODEL == "gigablue":
         tools = "/usr/bin/gigablue_blindscan"
         if os.path.exists(tools):

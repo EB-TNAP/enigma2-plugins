@@ -2,6 +2,7 @@ from __future__ import print_function
 from . import _
 from enigma import eTimer
 from Components.ActionMap import ActionMap
+from Components.config import config
 from Components.ConfigList import ConfigListScreen
 from Components.Label import Label
 from Components.NimManager import nimmanager
@@ -181,6 +182,14 @@ class Blindscan(BlindscanUIMixin, BlindscanEngineMixin, BlindscanVerifyMixin, Bl
 		self.bsTimer.callback.append(self.asyncBlindScan)
 
 		ConfigListScreen.__init__(self, self.list, session=session, on_change=self.changedEntry)
+
+		# Show/hide the low symbol rate entries as soon as "Scan start
+		# symbolrate" is typed to or away from 0 (see bsui.startSymbolChanged).
+		self._lowSrShown = None
+		self.lowSrRefreshTimer = eTimer()
+		self.lowSrRefreshTimer.callback.append(self.lowSrRefresh)
+		config.blindscan.start_symbol.addNotifier(self.startSymbolChanged, initial_call=False)
+		self.onClose.append(self.removeStartSymbolNotifier)
 		self["introduction"] = Label("")
 
 		self["actions"] = ActionMap(["SetupActions"],

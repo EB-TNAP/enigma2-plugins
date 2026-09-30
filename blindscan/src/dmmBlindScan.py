@@ -9,7 +9,7 @@ from Components.NimManager import getConfigSatlist, nimmanager
 from Components.Sources.CanvasSource import CanvasSource
 from Components.Sources.List import List
 from Components.Sources.StaticText import StaticText
-from enigma import eComponentScan, eDVBFrontendParameters, eDVBFrontendParametersSatellite, eDVBResourceManager, eTimer, getBoxType, getDesktop
+from enigma import eComponentScan, eDVBFrontendParameters, eDVBFrontendParametersSatellite, eDVBResourceManager, eDVBSatelliteEquipmentControl, eTimer, getBoxType, getDesktop
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Screens.ServiceScan import ServiceScan
@@ -180,9 +180,67 @@ class DmmBlindscanState(Screen):
 		self.close(False)
 
 
+def freq_round(freq, val):
+	# Same rounding as Dreambox ScanSetup: nearest multiple of val.
+	mod = freq % val
+	if mod >= val // 2:
+		return freq - mod + val
+	return freq - mod
+
+
+POL_CHAR = {
+	eDVBFrontendParametersSatellite.Polarisation_Horizontal: "H",
+	eDVBFrontendParametersSatellite.Polarisation_Vertical: "V",
+	eDVBFrontendParametersSatellite.Polarisation_CircularLeft: "L",
+	eDVBFrontendParametersSatellite.Polarisation_CircularRight: "R"}
+
+# Symbol rate of the throw-away tune that makes the driver drop a finished or
+# running blindscan (same trick as Dreambox ScanSetup, see driver_wa below).
+DRIVER_WA_SYMBOL_RATE = 12345000
+
+# A range that ends in "FAILED" further than this from its end, while the
+# driver was still moving through the band, is treated as the enigma2 20 s
+# blindscan tune timeout firing in an empty stretch, not as the driver
+# finishing, and is continued (at most MAX_STALL_RETRIES times in a row).
+STALL_MARGIN_KHZ = 20000
+MAX_STALL_RETRIES = 5
+
+
 class SatelliteTransponderSearchSupport:
+	# Port of the satellite blindscan in Dreambox Screens/ScanSetup.py
+	# (SatelliteTransponderSearchSupport) to TNAP/OpenPLi enigma2.
+	#
+	# Driver based blindscan ("Supports_Blind_Scan: yes" in /proc/bus/nim_sockets,
+	# Si216x, ...), same protocol as eDVBScan::scanBlindSearch in lib/dvb/scan.cpp:
+	#   - tune(parm, blindscan=True) with frequency = start of the range and
+	#     symbol_rate = width of the range in MHz
+	#   - each LOCK is a new transponder; tuning the SAME parameters again makes
+	#     the driver continue from where it stopped
+	#   - a tune failure means the range has been completed
+	# Because the driver continues whenever it sees the same parameters, a new
+	# range (or a new scan) that happens to use the same frequency and width as
+	# the previous one would be taken for a continuation of a completed run and
+	# fail at once - e.g. the vertical pass after the horizontal one. Dreambox
+	# prevents that with a throw-away tune at SR 12345000 first (driver_wa); the
+	# previous port replaced it with an extra 5 MHz horizontal "hack" range.
+	#
+	# Differences to the Dreambox original, all forced by TNAP/OpenPLi enigma2:
+	#   - the frontend state change signal is not exposed to Python here, so the
+	#     frontend is polled; tune() switches the state to TUNING synchronously,
+	#     which makes a level-triggered poll safe
+	#   - tuner_state is a string ("LOCKED", "FAILED", "LOSTLOCK", "TUNING")
+	#   - tune() takes the blindscan flag (it selects the 20 s blindscan timeout)
+	#
+	# C-band: enigma2 reports frequency = driver IF + (tuned frequency - tuned IF).
+	# That is right for a normal LNB but wrong for an inverted one (LO above the
+	# signal), so found frequencies are converted back with the LO of the range.
+	# Dreambox did this for a 5150 MHz LO only ("Hack for C-Band"); here it is
+	# done for any inverted LO: C-band 5150, C-band 5750 and the band-stacked
+	# 5150/5750 LNB (vertical on 5150, horizontal on 5750).
+
 	def satelliteTransponderSearchSessionClosed(self, *val):
 		user_aborted_scan = False
+		self.timer.stop()
 		self.releaseFrontend()
 		print("[dmmBlindscan][satelliteTransponderSearchSessionClosed] val", val)
 		if val and len(val):
@@ -193,170 +251,254 @@ class SatelliteTransponderSearchSupport:
 				user_aborted_scan = True
 		self.satellite_search_session = None
 		self.__tlist = None
-		self.timer.stop()
 		self.TransponderSearchFinished(user_aborted_scan)
 
 	def updateStateSat(self):
 		self.frontendStateChanged()
 
+	# --- frequency helpers -----------------------------------------------------
+
+	def isInvertedRange(self, bs_range):
+		return bs_range[3] > bs_range[1]  # LO above the band
+
+	def realFrequency(self, reported, base_freq, lo):
+		# reported = IF_found + (base_freq - IF_base), IF_base = |base_freq - lo|
+		if lo <= base_freq:
+			return reported  # normal LNB: enigma2 already reports the real frequency
+		if_base = abs(base_freq - lo)
+		if_found = reported - (base_freq - if_base)
+		return lo - if_found
+
+	def currentRange(self):
+		if self.current_range is None or self.current_range >= len(self.range_list):
+			return None
+		return self.range_list[self.current_range]
+
+	# --- state machine ---------------------------------------------------------
+
 	def frontendStateChanged(self):
-		if self.frontend is None:
-			self.timer.start(5000, True)
+		if self.frontend is None or self.parm is None:
 			return
 		x = {}
 		self.frontend.getFrontendStatus(x)
-		assert x, "getFrontendStatus failed!"
-		if x["tuner_state"] in ("LOCKED", "FAILED", "LOSTLOCK"):
-			state = self.satellite_search_session
+		if not x:
+			print("[dmmBlindscan][frontendStateChanged] getFrontendStatus failed")
+			self.timer.start(1000, True)
+			return
+		tuner_state = x.get("tuner_state")
+		state = self.satellite_search_session
 
-			d = {}
-			self.frontend.getTransponderData(d, False)
-			d["tuner_type"] = 'DVB-S' # what is this doing? Nothing good by the look of it.
-			r = ConvertToHumanReadable(d)
-
-			if x["tuner_state"] == "LOCKED":
-				freq = int(round(d["frequency"], -3)) # round to nearest 1000
-				parm = eDVBFrontendParametersSatellite()
-				parm.frequency = freq
-				if d["symbol_rate"] < 0:
-					print("[dmmBlindscan][frontendStateChanged] WARNING blind SR is < 0... skip")
-					if not self.auto_scan:
-						self.parm.frequency += self.parm.symbol_rate
-				else:
-					parm.symbol_rate = int(round(d["symbol_rate"], -3))
-					parm.fec = d["fec_inner"]
-					fec_inner = r["fec_inner"]
-					if parm.fec == eDVBFrontendParametersSatellite.FEC_None:
-						parm.fec = eDVBFrontendParametersSatellite.FEC_Auto
-						fec_inner = "Auto"
-					#parm.inversion = eDVBFrontendParametersSatellite.Inversion_Unknown
-					parm.inversion = eDVBFrontendParametersSatellite.Inversion_Off
-					parm.polarisation = d["polarization"]
-					parm.orbital_position = d["orbital_position"]
-					parm.system = d["system"]
-					parm.modulation = d["modulation"]
-					if parm.system == eDVBFrontendParametersSatellite.System_DVB_S2:
-						parm.rolloff = d["rolloff"]
-						parm.pilot = d["pilot"]
-					if hasattr(parm, "is_id"):
-						parm.is_id = d["is_id"]
-					if hasattr(parm, "pls_mode"):
-						parm.pls_mode = d["pls_mode"]
-					if hasattr(parm, "pls_code"):
-						parm.pls_code = d["pls_code"]
-					if hasattr(parm, "t2mi_plp_id"):
-						parm.t2mi_plp_id = d["t2mi_plp_id"]
-					if hasattr(parm, "t2mi_pid"):
-						parm.t2mi_pid = d["t2mi_pid"]
-
-					print("[dmmBlindscan][frontendStateChanged] About to run filters")
-					parm_list = self.runFilters([parm], self.__tlist) # parm_list will contain a maximum of one transponder as the input is only one transponder
-					if parm_list:
-						parm = parm_list[0]
-						self.__tlist.append(parm)
-
-					fstr = "%s %s %s %s %s %s" % (
-						str(parm.frequency // 1000),
-						{eDVBFrontendParametersSatellite.Polarisation_Horizontal: "H", eDVBFrontendParametersSatellite.Polarisation_Vertical: "V", eDVBFrontendParametersSatellite.Polarisation_CircularLeft: "L", eDVBFrontendParametersSatellite.Polarisation_CircularRight: "R"}.get(parm.polarisation),
-						str(parm.symbol_rate // 1000),
-						fec_inner,
-						r["system"],
-						r["modulation"])
-
-					if not parm_list:
-						print("[dmmBlindscan][frontendStateChanged] Transponder removed by filters, %s" % fstr)
-
-					sr = parm.symbol_rate
-					if self.auto_scan:
-						print("[dmmBlindscan][frontendStateChanged] LOCKED at", freq, {eDVBFrontendParametersSatellite.Polarisation_Horizontal: "H", eDVBFrontendParametersSatellite.Polarisation_Vertical: "V", eDVBFrontendParametersSatellite.Polarisation_CircularLeft: "L", eDVBFrontendParametersSatellite.Polarisation_CircularRight: "R"}.get(parm.polarisation))
-					else:
-						print("[dmmBlindscan][frontendStateChanged] LOCKED at", freq, "SEARCHED at", self.parm.frequency, "half bw", (135 * ((sr + 1000) // 1000) // 200), "half search range", (self.parm.symbol_rate // 2))
-						self.parm.frequency = freq
-						self.parm.frequency += (135 * ((sr + 999) // 1000) // 200)
-						self.parm.frequency += self.parm.symbol_rate // 2
-
-					if parm_list:
-						bm = state.getConstellationBitmap(5)
-						self.tp_found.append((fstr, bm))
-						state.updateConstellation(bm)
-
-					if len(self.tp_found):
-						state["list"].updateList(self.tp_found)
-					else:
-						state["list"].setList(self.tp_found)
-						state["list"].setIndex(0)
-			else:
-				if self.auto_scan: #when driver based auto scan is used we got a tuneFailed event when the scan has scanned the last frequency...
-					self.parm = self.setNextRange()
-				else:
-					self.parm.frequency += self.parm.symbol_rate
-
-			if self.auto_scan:
-#				freq = d["frequency"]
-#				freq = int(round(float(freq*2) // 1000)) * 1000
-#				freq //= 2
-				freq = int(round(d["frequency"], -3)) # round to nearest 1000
-				mhz_complete, mhz_done = self.stats(freq)
-				print("[dmmBlindscan][frontendStateChanged] CURRENT freq", freq, "%d/%d" % (mhz_done, mhz_complete))
-				check_finished = self.parm is None
-			else:
-				print("[dmmBlindscan][frontendStateChanged] NEXT freq", self.parm.frequency)
-				mhz_complete, mhz_done = self.stats()
-				check_finished = self.parm.frequency > self.range_list[self.current_range][1]
-				if check_finished:
-					self.parm = self.setNextRange()
-
-			seconds_done = int(time() - self.start_time)
-
-			if check_finished:
-				if self.parm is None:
-					tmpstr = _("%dMHz scanned") % mhz_complete
-					tmpstr += ', '
-					tmpstr += _("%d transponders found at %d:%02d min") % (len(self.tp_found), seconds_done // 60, seconds_done % 60)
-					state["progress"].setText(tmpstr)
-					state.setFinished()
-					self.frontend = None
-					self.raw_channel = None
-					return
-
-			if self.auto_scan:
-				tmpstr = str((freq + 500) // 1000)
-			else:
-				tmpstr = str((self.parm.frequency + 500) // 1000)
-
-			if self.parm.polarisation == eDVBFrontendParametersSatellite.Polarisation_Horizontal:
-				tmpstr += "H"
-			elif self.parm.polarisation == eDVBFrontendParametersSatellite.Polarisation_Vertical:
-				tmpstr += "V"
-			elif self.parm.polarisation == eDVBFrontendParametersSatellite.Polarisation_CircularLeft:
-				tmpstr += "L"
-			elif self.parm.polarisation == eDVBFrontendParametersSatellite.Polarisation_CircularRight:
-				tmpstr += "R"
-
-			tmpstr += ', '
-			tmpstr += "%d/%dMhz" % (mhz_done, mhz_complete)
-
-			tmpstr += ", "
-			tmpstr += _("%d transponder(s) found") % len(self.tp_found)
-
-			tmpstr += ', '
-
-			seconds_complete = (seconds_done * mhz_complete) // max(mhz_done, 1)
-			tmpstr += _("%d:%02d/%d:%02dmin") % (seconds_done // 60, seconds_done % 60, seconds_complete // 60, seconds_complete % 60)
-
-			state["progress"].setText(tmpstr)
-
+		# throw-away tune done (locked or not): start the real blindscan range
+		if self.driver_wa and tuner_state in ("LOCKED", "FAILED", "LOSTLOCK"):
+			self.parm.symbol_rate = self.driver_wa
+			self.driver_wa = False
 			self.tuneNext()
+			self.timer.start(self.poll_ms, True)
+			return
+
+		if tuner_state not in ("LOCKED", "FAILED", "LOSTLOCK", "TUNING"):
+			print("[dmmBlindscan][frontendStateChanged] unhandled tuner state", tuner_state)
+			self.timer.start(self.poll_ms, True)
+			return
+
+		bs_range = self.currentRange()
+		lo = bs_range[3]
+		band_base_freq = self.parm.frequency
+
+		d = {}
+		self.frontend.getTransponderData(d, False)
+		d["tuner_type"] = 'DVB-S'
+		reported = d.get("frequency", 0) or 0
+		cur_freq = self.realFrequency(reported, band_base_freq, lo) if reported else None
+
+		if tuner_state == "TUNING":
+			if self.driver_wa:
+				self.timer.start(self.poll_ms, True)
+				return
+			if self.auto_scan and cur_freq and bs_range[0] - 60000 <= cur_freq <= bs_range[1] + 60000:
+				self.updateProgress(state, cur_freq)
+			self.timer.start(self.poll_ms, True)
+			return
+
+		if tuner_state == "LOCKED":
+			self.transponderLocked(state, d, cur_freq)
+			if self.auto_scan:
+				self.stall_retries = 0
+				self.last_fail_freq = None
+				self.updateProgress(state, cur_freq)
+				self.tuneNext()  # same parameters: the driver continues the range
+				self.timer.start(self.poll_ms, True)
+				return
+		elif tuner_state == "LOSTLOCK" and self.auto_scan:
+			# lock was lost again before it could be read; carry on with the range
+			print("[dmmBlindscan][frontendStateChanged] LOSTLOCK, continuing range")
+			self.tuneNext()
+			self.timer.start(self.poll_ms, True)
+			return
+		elif self.auto_scan:  # FAILED
+			if self.rangeStalled(bs_range, cur_freq, band_base_freq):
+				self.stall_retries += 1
+				print("[dmmBlindscan][frontendStateChanged] FAILED at %s, %d kHz before end of range, continuing (%d/%d)" % (
+					cur_freq, self.remainingKhz(bs_range, cur_freq), self.stall_retries, MAX_STALL_RETRIES))
+				self.tuneNext()
+				self.timer.start(self.poll_ms, True)
+				return
+			print("[dmmBlindscan][frontendStateChanged] range %s completed" % str(bs_range[:3]))
+			self.stall_retries = 0
+			self.last_fail_freq = None
+			self.parm = self.setNextRange()
+			if self.parm is None:
+				self.scanFinished(state)
+				return
+			self.startRange()
+			self.updateProgress(state, None)
+			self.timer.start(self.poll_ms, True)
+			return
+
+		# manual (stepping) mode: LOCKED already advanced self.parm; FAILED/LOSTLOCK step on
+		if tuner_state != "LOCKED":
+			self.parm.frequency += self.parm.symbol_rate
+		print("[dmmBlindscan][frontendStateChanged] NEXT freq", self.parm.frequency)
+		if self.parm.frequency > self.range_list[self.current_range][1]:
+			self.parm = self.setNextRange()
+			if self.parm is None:
+				self.scanFinished(state)
+				return
+		self.updateProgress(state, None)
+		self.tuneNext()
+		self.timer.start(self.poll_ms, True)
+
+	def transponderLocked(self, state, d, freq):
+		r = ConvertToHumanReadable(d)
+		sr = d.get("symbol_rate", -1)
+		if freq is None or sr is None or sr < 0:
+			print("[dmmBlindscan][transponderLocked] WARNING blind SR is < 0... skip")
+			if not self.auto_scan:
+				self.parm.frequency += self.parm.symbol_rate
+			return
+		parm = eDVBFrontendParametersSatellite()
+		parm.frequency = freq_round(freq, 250)
+		parm.symbol_rate = min(freq_round(sr, 500), 45000000)
+		parm.fec = d.get("fec_inner", eDVBFrontendParametersSatellite.FEC_Auto)
+		fec_inner = r.get("fec_inner", "Auto")
+		if parm.fec == eDVBFrontendParametersSatellite.FEC_None:
+			parm.fec = eDVBFrontendParametersSatellite.FEC_Auto
+			fec_inner = "Auto"
+		parm.inversion = eDVBFrontendParametersSatellite.Inversion_Unknown
+		parm.polarisation = d.get("polarization", self.parm.polarisation)
+		parm.orbital_position = d.get("orbital_position", self.orb_pos)
+		parm.system = d.get("system", eDVBFrontendParametersSatellite.System_DVB_S)
+		parm.modulation = d.get("modulation", eDVBFrontendParametersSatellite.Modulation_QPSK)
+		if parm.system == eDVBFrontendParametersSatellite.System_DVB_S2:
+			parm.rolloff = d.get("rolloff", eDVBFrontendParametersSatellite.RollOff_alpha_0_35)
+			parm.pilot = d.get("pilot", eDVBFrontendParametersSatellite.Pilot_Unknown)
+		if hasattr(parm, "is_id"):
+			parm.is_id = d.get("is_id", eDVBFrontendParametersSatellite.No_Stream_Id_Filter)
+		if hasattr(parm, "pls_mode"):
+			parm.pls_mode = d.get("pls_mode", eDVBFrontendParametersSatellite.PLS_Gold)
+		if hasattr(parm, "pls_code"):
+			parm.pls_code = d.get("pls_code", eDVBFrontendParametersSatellite.PLS_Default_Gold_Code)
+		if hasattr(parm, "t2mi_plp_id"):
+			parm.t2mi_plp_id = d.get("t2mi_plp_id", eDVBFrontendParametersSatellite.No_T2MI_PLP_Id)
+		if hasattr(parm, "t2mi_pid"):
+			parm.t2mi_pid = d.get("t2mi_pid", eDVBFrontendParametersSatellite.T2MI_Default_Pid)
+
+		fstr = "%s %s %s %s %s %s" % (
+			str(parm.frequency // 1000),
+			POL_CHAR.get(parm.polarisation, ""),
+			str(parm.symbol_rate // 1000),
+			fec_inner,
+			r.get("system", ""),
+			r.get("modulation", ""))
+
+		if self.auto_scan:
+			print("[dmmBlindscan][transponderLocked] LOCKED at", freq, POL_CHAR.get(parm.polarisation, ""), "reported", d.get("frequency"))
 		else:
-			print("[dmmBlindscan]unhandled tuner state", x["tuner_state"])
-		self.timer.start(1500, True)
+			print("[dmmBlindscan][transponderLocked] LOCKED at", freq, "SEARCHED at", self.parm.frequency, "half bw", (135 * ((sr + 1000) // 1000) // 200), "half search range", (self.parm.symbol_rate // 2))
+			self.parm.frequency = freq
+			self.parm.frequency += (135 * ((sr + 999) // 1000) // 200)
+			self.parm.frequency += self.parm.symbol_rate // 2
+
+		parm_list = self.runFilters([parm], self.__tlist)  # at most one transponder in, at most one out
+		if parm_list:
+			self.__tlist.append(parm_list[0])
+			bm = state.getConstellationBitmap(5)
+			self.tp_found.append((fstr, bm))
+			state.updateConstellation(bm)
+			if len(self.tp_found) > 1:
+				state["list"].updateList(self.tp_found)
+			else:
+				state["list"].setList(self.tp_found)
+				state["list"].setIndex(0)
+		else:
+			print("[dmmBlindscan][transponderLocked] transponder removed by filters, %s" % fstr)
+
+	def remainingKhz(self, bs_range, freq):
+		if freq is None:
+			return bs_range[1] - bs_range[0]
+		if self.isInvertedRange(bs_range):
+			return max(0, freq - bs_range[0])  # inverted: the scan runs downwards in frequency
+		return max(0, bs_range[1] - freq)
+
+	def rangeStalled(self, bs_range, freq, base_freq):
+		# FAILED can also be enigma2's 20 s blindscan tune timeout firing while the
+		# driver is still crossing an empty stretch of band. Carry on in that case,
+		# but only when the driver reports its search position (otherwise there is
+		# no way to tell a timeout from the real end) and keeps making progress.
+		if freq is None or self.stall_retries >= MAX_STALL_RETRIES:
+			return False
+		if abs(freq - base_freq) <= 1000:
+			return False  # driver does not report its position
+		if self.remainingKhz(bs_range, freq) <= STALL_MARGIN_KHZ:
+			return False
+		moved = self.last_fail_freq is None or abs(freq - self.last_fail_freq) > 1000
+		self.last_fail_freq = freq
+		return moved
+
+	def updateProgress(self, state, freq):
+		if state is None:
+			return
+		mhz_complete, mhz_done = self.stats(freq)
+		if freq is None:
+			freq = self.parm.frequency
+		seconds_done = int(time() - self.start_time)
+		tmpstr = "%d%s, %d/%dMHz, " % ((freq + 500) // 1000, POL_CHAR.get(self.parm.polarisation, ""), mhz_done, mhz_complete)
+		tmpstr += _("%d transponder(s) found") % len(self.tp_found)
+		seconds_complete = (seconds_done * mhz_complete) // max(mhz_done, 1)
+		tmpstr += ', ' + _("%d:%02d/%d:%02dmin") % (seconds_done // 60, seconds_done % 60, seconds_complete // 60, seconds_complete % 60)
+		state["progress"].setText(tmpstr)
+
+	def scanFinished(self, state):
+		mhz_complete, mhz_done = self.stats(None)
+		seconds_done = int(time() - self.start_time)
+		tmpstr = _("%dMHz scanned") % mhz_complete
+		tmpstr += ', '
+		tmpstr += _("%d transponders found at %d:%02d min") % (len(self.tp_found), seconds_done // 60, seconds_done % 60)
+		print("[dmmBlindscan][scanFinished] %s" % tmpstr)
+		self.timer.stop()
+		if state is not None:
+			state["progress"].setText(tmpstr)
+			state.setFinished()
+		self.releaseFrontend()
 
 	def tuneNext(self):
-		if self.parm is not None:
-			print("[dmmBlindscan][tuneNext] pos %d, freq %d, pol %d, sys %d" % (self.parm.orbital_position, self.parm.frequency, self.parm.polarisation, self.parm.system))
+		if self.parm is not None and self.frontend is not None:
+			print("[dmmBlindscan][tuneNext] pos %d, freq %d, sr %d, pol %d, sys %d" % (self.parm.orbital_position, self.parm.frequency, self.parm.symbol_rate, self.parm.polarisation, self.parm.system))
 			tparm = eDVBFrontendParameters()
 			tparm.setDVBS(self.parm, False)
-			self.frontend.tune(tparm, True)
+			self.frontend.tune(tparm, bool(self.auto_scan and not self.driver_wa))
+
+	def startRange(self):
+		# Driver based scan: always start a range with the throw-away tune, so the
+		# driver never mistakes it for the continuation of the previous range (or of
+		# an earlier scan with the same parameters). The throw-away tune is a normal
+		# tune, so it also sets the new polarisation/band on the LNB beforehand.
+		if self.auto_scan:
+			self.driver_wa = self.parm.symbol_rate
+			self.parm.symbol_rate = DRIVER_WA_SYMBOL_RATE
+			if hasattr(self.parm, "is_id"):
+				self.parm.is_id = eDVBFrontendParametersSatellite.No_Stream_Id_Filter
+		self.tuneNext()
 
 	def setNextRange(self):
 		if self.current_range is None:
@@ -368,7 +510,9 @@ class SatelliteTransponderSearchSupport:
 			bs_range = self.range_list[self.current_range]
 			print("[dmmBlindscan][setNextRange] Sat Blindscan current range", bs_range)
 			parm = eDVBFrontendParametersSatellite()
-			if self.is_c_band_scan:
+			# inverted (C-band) LNB: the lowest IF is at the TOP of the band, so a
+			# driver scan (which runs upwards in IF) starts at the range stop
+			if self.auto_scan and self.isInvertedRange(bs_range):
 				parm.frequency = bs_range[1]
 			else:
 				parm.frequency = bs_range[0]
@@ -388,7 +532,7 @@ class SatelliteTransponderSearchSupport:
 				steps = 4000
 				parm.system = eDVBFrontendParametersSatellite.System_DVB_S
 			if self.auto_scan:
-				parm.symbol_rate = (bs_range[1] - bs_range[0]) // 1000
+				parm.symbol_rate = (bs_range[1] - bs_range[0]) // 1000  # search width in MHz
 			else:
 				parm.symbol_rate = steps
 			parm.fec = eDVBFrontendParametersSatellite.FEC_Auto
@@ -401,18 +545,22 @@ class SatelliteTransponderSearchSupport:
 
 	def stats(self, freq=None):
 		if freq is None:
-			freq = self.parm.frequency
+			freq = self.parm.frequency if self.parm is not None else None
 		mhz_complete = 0
 		mhz_done = 0
-		cnt = 0
-		for range in self.range_list:
-			mhz = (range[1] - range[0]) // 1000
+		for cnt, bs_range in enumerate(self.range_list):
+			mhz = (bs_range[1] - bs_range[0]) // 1000
 			mhz_complete += mhz
-			if cnt == self.current_range:
-				mhz_done += (freq - range[0]) // 1000
-			elif cnt < self.current_range:
-				mhz_done += mhz
-			cnt += 1
+			if self.current_range is None or cnt > self.current_range:
+				continue
+			if cnt < self.current_range or freq is None:
+				mhz_done += mhz if cnt < self.current_range else 0
+				continue
+			if self.auto_scan and self.isInvertedRange(bs_range):
+				done = (bs_range[1] - freq) // 1000
+			else:
+				done = (freq - bs_range[0]) // 1000
+			mhz_done += max(0, min(mhz, done))
 		return mhz_complete, mhz_done
 
 	def openFrontend(self):
@@ -458,6 +606,17 @@ class SatelliteTransponderSearchSupport:
 		self.frontend = None
 		self.raw_channel = None
 
+	def getBandCutoff(self):
+		# Universal LNB: 11700000. C-band LNBs report their LO/threshold, which is
+		# above the band and therefore never splits a range.
+		try:
+			cutoffs = eDVBSatelliteEquipmentControl.getInstance().getBandCutOffFrequency(self.feid, self.orb_pos)
+			if cutoffs:
+				return int(cutoffs[0])
+		except Exception as e:
+			print("[dmmBlindscan][getBandCutoff] %s" % str(e))
+		return 11700000 if self.is_Ku_band_scan else 0
+
 	def startSatelliteTransponderSearch(self):
 		self.releaseFrontend()
 		self.nim = nimmanager.nim_slots[self.feid]
@@ -465,9 +624,13 @@ class SatelliteTransponderSearchSupport:
 		self.__tlist = []
 		self.tp_found = []
 		self.current_range = None
-		self.range_list = [] # contains tuples, (start, stop, polarisation), max length 4, i.e. 4 sub-bands
+		self.range_list = []  # tuples (start kHz, stop kHz, polarisation, LO kHz)
+		self.parm = None
+		self.driver_wa = False
+		self.stall_retries = 0
+		self.last_fail_freq = None
+		self.poll_ms = 500
 		tuner_no = -1
-		self.auto_scan = False
 
 		print("[dmmBlindscan][startSatelliteTransponderSearch] tunername", tunername)
 		self.auto_scan = nimmanager.nim_slots[self.feid].supportsBlindScan() or tunername.startswith('Si216')
@@ -480,52 +643,45 @@ class SatelliteTransponderSearchSupport:
 				self.session.open(MessageBox, text, MessageBox.TYPE_ERROR)
 				return
 
-			band_cutoff_frequency = 11700001
+			band_cutoff_frequency = self.getBandCutoff()
 
 			s1 = self.dmmBlindscan.freq_start.value * 1000
 			s2 = self.dmmBlindscan.freq_stop.value * 1000
-
-			start = min(s1, s2)
-			stop = max(s1, s2)
-
-			if self.auto_scan: # hack for driver based blindscan... extend search range +/- 50Mhz
-				freq_limits = list(map(lambda x: x * 1000, self.freq_limits))
-				start -= 50000
-				stop += 50000
-				if start < freq_limits[0]:
-					start = freq_limits[0]
-				if stop > freq_limits[1]:
-					stop = freq_limits[1]
+			user_start = self.min_freq = min(s1, s2)
+			user_stop = self.max_freq = max(s1, s2)
 
 			pols = {eDVBFrontendParametersSatellite.Polarisation_Horizontal: "horizontal", eDVBFrontendParametersSatellite.Polarisation_Vertical: "vertical"}
-			for pol in (eDVBFrontendParametersSatellite.Polarisation_Vertical, eDVBFrontendParametersSatellite.Polarisation_Horizontal):
-				if pols[pol] in self.dmmBlindscan.polarization.value:
-					if self.auto_scan:
-						pol or self.range_list.append((start, min(stop, start + 5000), pol)) # hack alert, this is crap and should not be here, but scan misses a lot of services without it.
-						if start < band_cutoff_frequency:
-							self.range_list.append((start, min(stop, band_cutoff_frequency - 1), pol))
-						if stop > band_cutoff_frequency:
-							self.range_list.append((max(band_cutoff_frequency, start), stop, pol))
-					else:
-						self.range_list.append((start, stop, pol))
-
-#			if self.dmmBlindscan.multiple_scan.value > 1:
-#				self.range_list = [self.range_list[i//self.dmmBlindscan.multiple_scan.value] for i in range(len(self.range_list)*self.dmmBlindscan.multiple_scan.value)]
+			for pol in (eDVBFrontendParametersSatellite.Polarisation_Horizontal, eDVBFrontendParametersSatellite.Polarisation_Vertical):
+				if pols[pol] not in self.dmmBlindscan.polarization.value:
+					continue
+				lo = self.loForPolarisation(pol)
+				pol_limits = [x * 1000 for x in self.polarisationFreqLimits(pol)]
+				start = max(user_start, pol_limits[0])
+				stop = min(user_stop, pol_limits[1])
+				if start >= stop:
+					print("[dmmBlindscan][startSatelliteTransponderSearch] %s: %d-%d kHz is outside what this LNB receives on that polarisation (%d-%d kHz), skipped" % (pols[pol], user_start, user_stop, pol_limits[0], pol_limits[1]))
+					continue
+				if self.auto_scan:  # hack for driver based blindscan... extend search range +/- 50MHz
+					start = max(start - 50000, pol_limits[0])
+					stop = min(stop + 50000, pol_limits[1])
+				if self.auto_scan and band_cutoff_frequency and start < band_cutoff_frequency < stop:
+					self.range_list.append((start, band_cutoff_frequency, pol, self.loForFrequency(pol, start)))
+					self.range_list.append((band_cutoff_frequency, stop, pol, self.loForFrequency(pol, stop)))
+				else:
+					self.range_list.append((start, stop, pol, lo if lo else self.loForFrequency(pol, start)))
 
 			print("[dmmBlindscan][startSatelliteTransponderSearch] self.range_list", self.range_list)
 
+			self.start_time = time()
 			self.parm = self.setNextRange()
 			if self.parm is not None:
-				tparm = eDVBFrontendParameters()
-				tparm.setDVBS(self.parm, False)
-				self.frontend.tune(tparm, True)
-				self.start_time = time()
+				self.startRange()
 				tmpstr = _("Searching for active satellite transponders...")
 			else:
 				tmpstr = _("Nothing to scan! Press Exit!")
 			x = {}
-			data = self.frontend.getFrontendData(x)
-			tuner_no = x["tuner_number"]
+			self.frontend.getFrontendData(x)
+			tuner_no = x.get("tuner_number", self.feid)
 		else:
 			if "Sundtek DVB-S" in tunername:
 				tmpstr = _("Use Sundtek full hardware blind scan!")
@@ -534,11 +690,9 @@ class SatelliteTransponderSearchSupport:
 			self.session.open(MessageBox, tmpstr, MessageBox.TYPE_ERROR)
 			return
 		self.satellite_search_session = self.session.openWithCallback(self.satelliteTransponderSearchSessionClosed, DmmBlindscanState, tuner_no, tmpstr)
-		#if self.auto_scan:
 		self.timer = eTimer()
 		self.timer.callback.append(self.updateStateSat)
-		self.timer.stop()
-		self.updateStateSat()
+		self.timer.start(self.poll_ms, True)
 
 
 class DmmBlindscan(ConfigListScreen, Screen, SatelliteTransponderSearchSupport, TransponderFiltering):
@@ -550,6 +704,7 @@ class DmmBlindscan(ConfigListScreen, Screen, SatelliteTransponderSearchSupport, 
 		self.service = session.nav.getCurrentService()
 		self.feinfo = None
 		self.is_c_band_scan = False
+		self.c_band_lnb_type = None
 		self.is_Ku_band_scan = False
 		self.user_defined_lnb_scan = False
 		self.user_defined_lnb_lo_freq = 0
@@ -645,7 +800,12 @@ class DmmBlindscan(ConfigListScreen, Screen, SatelliteTransponderSearchSupport, 
 
 		self.searchtypeEntry = getConfigListEntry(_("Search type"), self.search_type, _('"scan for channels" searches for channels and saves them to your receiver; "Save to XML" does a transponder search and saves the results in satellites.xml format and stores it in /tmp'))
 		self.list.append(self.searchtypeEntry)
-		self.list.append(getConfigListEntry(_("Scan start frequency"), self.dmmBlindscan.freq_start, _("Frequency values must be between %d MHz and %d MHz") % (self.freq_limits[0], self.freq_limits[1] - 1)))
+		freq_help = _("Frequency values must be between %d MHz and %d MHz") % (self.freq_limits[0], self.freq_limits[1] - 1)
+		if self.c_band_lnb_type == "c_band_bandstack":
+			freq_help += _(" (%s LNB: vertical is searched on 3000-4200 MHz, horizontal on 3600-4800 MHz)") % self.cBandLnb()["name"]
+		elif self.cBandLnb():
+			freq_help += _(" (%s LNB)") % self.cBandLnb()["name"]
+		self.list.append(getConfigListEntry(_("Scan start frequency"), self.dmmBlindscan.freq_start, freq_help))
 		self.list.append(getConfigListEntry(_("Scan stop frequency"), self.dmmBlindscan.freq_stop, _("Frequency values must be between %d MHz and %d MHz") % (self.freq_limits[0] + 1, self.freq_limits[1])))
 		self.list.append(getConfigListEntry(_("Polarisation"), self.dmmBlindscan.polarization, _("Polarisation, select horizontal, vertical or both.")))
 		self.list.append(getConfigListEntry(_("Scan start symbolrate"), self.dmmBlindscan.sr_start, _("Symbol rate values are in megasymbols; enter a value between %d and %d") % (self.sr_limits[0], self.sr_limits[1] - 1)))
@@ -793,27 +953,74 @@ class DmmBlindscan(ConfigListScreen, Screen, SatelliteTransponderSearchSupport, 
 
 		self.updateFreqLimits()
 
+	# C-band LNBs (all inverted: LO above the signal). The band each one can
+	# deliver to a 950-2150 MHz tuner is LO-2150 .. LO-950 MHz.
+	#   c_band            5150 MHz                        3000-4200 MHz
+	#   c_band_5750       5750 MHz                        3600-4800 MHz
+	#   c_band_bandstack  V on 5150 MHz, H on 5750 MHz    V 3000-4200, H 3600-4800
+	C_BAND_LNBS = {
+		"c_band": {"lo_v": 5150, "lo_h": 5150, "default": (3400, 4200), "name": "C-band 5150"},
+		"c_band_5750": {"lo_v": 5750, "lo_h": 5750, "default": (3625, 4800), "name": "C-band 5750"},
+		"c_band_bandstack": {"lo_v": 5150, "lo_h": 5750, "default": (3400, 4800), "name": "C-band bandstack 5150/5750"},
+	}
+
+	def cBandLnb(self):
+		return self.C_BAND_LNBS.get(self.c_band_lnb_type)
+
+	def loForFrequency(self, pol, freq_khz=None):
+		"""LO in kHz the LNB uses for this polarisation (and, for a universal LNB, band)."""
+		cb = self.cBandLnb()
+		if cb:
+			return (cb["lo_v"] if pol == eDVBFrontendParametersSatellite.Polarisation_Vertical else cb["lo_h"]) * 1000
+		if self.user_defined_lnb_scan:
+			return self.user_defined_lnb_lo_freq * 1000
+		if freq_khz is not None and freq_khz >= 11700000:
+			return self.universal_lo_freq["high"] * 1000
+		return self.universal_lo_freq["low"] * 1000
+
+	def loForPolarisation(self, pol):
+		cb = self.cBandLnb()
+		if cb:
+			return self.loForFrequency(pol)
+		return 0  # not fixed per polarisation (universal LNB depends on the band)
+
+	def polarisationFreqLimits(self, pol):
+		"""Frequencies in MHz this LNB can deliver on this polarisation."""
+		cb = self.cBandLnb()
+		if cb:
+			lo = self.loForFrequency(pol) // 1000
+			return (lo - self.tunerIfLimits["high"], lo - self.tunerIfLimits["low"])
+		return self.freq_limits
+
 	def updateFreqLimits(self):
 		self.Ku_band_freq_limits = {"low": 10700, "high": 12750}
 		self.universal_lo_freq = {"low": 9750, "high": 10600}
-		self.c_band_freq_limits = {"low": 3000, "high": 4200, "default_low": 3400, "default_high": 4200}
 		self.tunerIfLimits = {"low": 950, "high": 2150}
 		self.circular_lnb_lo_freq = 10750
 		self.SatBandCheck()
 		self.freq_limits = (10700, 12750)
-		if self.is_c_band_scan:
-			self.freq_limits = (self.c_band_freq_limits["low"], self.c_band_freq_limits["high"])
+		default = None
+		cb = self.cBandLnb()
+		if cb:
+			los = (cb["lo_v"], cb["lo_h"])
+			self.freq_limits = (min(los) - self.tunerIfLimits["high"], max(los) - self.tunerIfLimits["low"])
+			default = cb["default"]
 		elif self.is_Ku_band_scan:
 			self.freq_limits = (self.Ku_band_freq_limits["low"], self.Ku_band_freq_limits["high"])
 		elif self.user_defined_lnb_scan:
 			self.freq_limits = (self.user_defined_lnb_lo_freq + self.tunerIfLimits["low"], self.user_defined_lnb_lo_freq + self.tunerIfLimits["high"])
+		if default is None:
+			default = self.freq_limits
 
-		if self.is_c_band_scan:
-			self.dmmBlindscan.freq_start = ConfigInteger(default=self.c_band_freq_limits["default_low"], limits=(self.freq_limits[0], self.freq_limits[1]))
-			self.dmmBlindscan.freq_stop = ConfigInteger(default=self.c_band_freq_limits["default_high"], limits=(self.freq_limits[0], self.freq_limits[1]))
-		else:
-			self.dmmBlindscan.freq_start = ConfigInteger(default=self.freq_limits[0], limits=(self.freq_limits[0], self.freq_limits[1]))
-			self.dmmBlindscan.freq_stop = ConfigInteger(default=self.freq_limits[1], limits=(self.freq_limits[0], self.freq_limits[1]))
+		# keep what the user typed when the limits allow it (e.g. rebuilding the
+		# list for another setting on the same satellite)
+		old = (getattr(self.dmmBlindscan, "freq_start", None), getattr(self.dmmBlindscan, "freq_stop", None))
+		start_val, stop_val = default
+		if old[0] is not None and old[1] is not None and getattr(self, "_freq_limits_used", None) == self.freq_limits:
+			start_val, stop_val = old[0].value, old[1].value
+		self._freq_limits_used = self.freq_limits
+		self.dmmBlindscan.freq_start = ConfigInteger(default=start_val, limits=(self.freq_limits[0], self.freq_limits[1]))
+		self.dmmBlindscan.freq_stop = ConfigInteger(default=stop_val, limits=(self.freq_limits[0], self.freq_limits[1]))
 
 	def keyLeft(self):
 		ConfigListScreen.keyLeft(self)
@@ -928,6 +1135,7 @@ class DmmBlindscan(ConfigListScreen, Screen, SatelliteTransponderSearchSupport, 
 			cur_orb_pos = -9999
 		print("[dmmBlindscan] cur_orb_pos : ", cur_orb_pos)
 		self.is_c_band_scan = False
+		self.c_band_lnb_type = None  # "c_band", "c_band_5750" or "c_band_bandstack", see C_BAND_LNBS
 		self.is_Ku_band_scan = False
 		self.user_defined_lnb_scan = False
 		self.user_defined_lnb_lo_freq = 0
@@ -959,8 +1167,15 @@ class DmmBlindscan(ConfigListScreen, Screen, SatelliteTransponderSearchSupport, 
 			if lof == "universal_lnb":
 				self.is_Ku_band_scan = True
 				return True
-			elif lof == "c_band":
+			elif lof in self.C_BAND_LNBS:  # c_band (5150), c_band_5750, c_band_bandstack (5150/5750)
 				self.is_c_band_scan = True
+				self.c_band_lnb_type = lof
+				return True
+			elif lof == "user_defined" and currLnb.lofl.value == currLnb.lofh.value and currLnb.lofl.value in (5150, 5750):
+				# a C-band LNB entered as "user defined": it is inverted, so treat it as one
+				self.is_c_band_scan = True
+				self.c_band_lnb_type = "c_band" if currLnb.lofl.value == 5150 else "c_band_5750"
+				print("[dmmBlindscan][SatBandCheck] user defined LNB %d MHz handled as %s" % (currLnb.lofl.value, self.c_band_lnb_type))
 				return True
 			elif lof == "user_defined" and currLnb.lofl.value == currLnb.lofh.value and currLnb.lofl.value > 5000 and currLnb.lofl.value < 30000:
 				if currLnb.lofl.value == self.circular_lnb_lo_freq and currLnb.lofh.value == self.circular_lnb_lo_freq and cur_orb_pos in (360, 560): # "circular_lnb" legacy support hack. For people using a "circular" LNB but that have their tuner set up as "user defined".
