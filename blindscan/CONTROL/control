@@ -1,5 +1,5 @@
 Package: enigma2-plugin-systemplugins-blindscan
-Version: 1.2.4-r0
+Version: 1.2.5-r0
 Description: satelite blind scan
 Maintainer: author of the original OE-A code Huevos
 Recommends: virtual/blindscan-dvbs

@@ -1331,6 +1331,7 @@ class DriverScanController(SatelliteTransponderSearchSupport, TransponderFilteri
 		self.feid = feid
 		self.orb_pos = orb_pos
 		self.is_c_band_scan = downward		# seek runs downwards in RF (inverting LNB)
+		self.is_Ku_band_scan = bool(ku_band)
 		self.rf_start = int(min(rf_start_mhz, rf_stop_mhz))
 		self.rf_stop = int(max(rf_start_mhz, rf_stop_mhz))
 		# The engine widens a driver range by 50 MHz inside these limits.
@@ -1345,6 +1346,18 @@ class DriverScanController(SatelliteTransponderSearchSupport, TransponderFilteri
 		self.dmmBlindscan.polarization = _Value(" and ".join(polarisations))	# engine matches "horizontal"/"vertical"
 		self.dmmBlindscan.system = _Value(eDVBFrontendParametersSatellite.System_DVB_S2)	# S2 requests lock DVB-S carriers too
 		self.dmmBlindscan.accuracy = _Value(2)
+
+	# The driver reports real RF, so no LO conversion applies: a LO of 0 keeps
+	# every range "normal" (see realFrequency/isInvertedRange). The scan
+	# direction for an inverting LNB is carried by is_c_band_scan (SeekPlanner).
+	def loForFrequency(self, pol, freq_khz=None):
+		return 0
+
+	def loForPolarisation(self, pol):
+		return 0
+
+	def polarisationFreqLimits(self, pol):
+		return self.freq_limits
 
 	def start(self):
 		print("[dmmBlindscan][DriverScanController] orb %d, %d-%d MHz, pol '%s', SR %d-%d, downward %s" % (
