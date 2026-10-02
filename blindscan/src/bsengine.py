@@ -13,6 +13,7 @@ from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDS
 from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebugException
+from .bsseek import useDriverSeek
 
 
 class BlindscanEngineMixin(object):
@@ -182,6 +183,10 @@ class BlindscanEngineMixin(object):
 				print("[Blindscan][doRun] " + nimName + " does not support blindscan.")
 				return
 
+		if useDriverSeek():
+			self.startDriverScan(tmp_list[0], tmp_pol)
+			return
+
 		self.full_data = ""
 		self.resetGbbsState()
 		self.total_list = []
@@ -288,6 +293,68 @@ class BlindscanEngineMixin(object):
 			eDVBFrontendParametersSatellite.PLS_Default_Gold_Code,
 			eDVBFrontendParametersSatellite.No_T2MI_PLP_Id,
 			eDVBFrontendParametersSatellite.T2MI_Default_Pid)
+
+	# --- AB-COM Pulse 4K: driver seek instead of a vendor binary -------------
+	# No blindscan binary exists for this receiver; the Si2166D driver does a
+	# blind seek itself. The settings come from this screen as usual; the
+	# search runs in dmmBlindScan's engine and live screen (found carriers and
+	# constellation shown as they lock), and the found list comes back here for
+	# the normal filters, results list, XML and service scan.
+
+	def driverScanRange(self):
+		"""Real RF range (MHz) of this scan and whether the seek runs downwards."""
+		if self.user_defined_lnb_scan:
+			if config.blindscan.user_defined_lnb_inversion.value:
+				return (self.blindscan_user_defined_lnb_inverted_start_frequency.value,
+					self.blindscan_user_defined_lnb_inverted_stop_frequency.value, True)
+			return (self.blindscan_user_defined_lnb_start_frequency.value,
+				self.blindscan_user_defined_lnb_stop_frequency.value, False)
+		downward = bool(self.is_c_band_scan or self.is_c_band_5750_scan or self.is_c_band_bandstack_scan)
+		return (self.blindscan_start_frequency, self.blindscan_stop_frequency, downward)
+
+	def startDriverScan(self, orb, tmp_pol):
+		from .dmmBlindScan import DriverScanController
+		self.orb_position = orb[0]
+		self.sat_name = orb[1]
+		self.feid = int(self.scan_nims.value)
+		self.adjust_freq = False	# the driver reports real RF, nothing to convert
+		self.panel = None
+		self.scan_aborted = False
+		rf_start, rf_stop, downward = self.driverScanRange()
+		self.start_freq = min(rf_start, rf_stop)	# Start/Stop freq. keys for ServiceScan
+		self.end_freq = max(rf_start, rf_stop)
+		self.releaseFrontend()	# the search engine allocates its own
+		self.driverScan = DriverScanController(self.session, self.feid, orb[0], rf_start, rf_stop, downward, tmp_pol,
+			config.blindscan.start_symbol.value, config.blindscan.stop_symbol.value, bool(self.is_Ku_band_scan),
+			self.driverScanFinished)
+		settle_ms = self.getRotorSettleMs(orb[0])
+		if settle_ms > 0:
+			# let the dish arrive before the first seek (same reason as doRun)
+			self.session.openWithCallback(self.driverScanSettled, MessageBox, _("Waiting for dish to reach position..."),
+				MessageBox.TYPE_INFO, timeout=max(1, (settle_ms + 999) // 1000))
+		else:
+			self.driverScan.start()
+
+	def driverScanSettled(self, *args):
+		if self.driverScan:
+			self.driverScan.start()
+
+	def driverScanFinished(self, tlist, user_aborted):
+		self.driverScan = None
+		if user_aborted:
+			self.scan_aborted = True
+			self.tmp_tplist = []
+			self.session.openWithCallback(self.callbackNone, MessageBox, _("The blindscan run was cancelled by the user."), MessageBox.TYPE_INFO, timeout=10)
+			return
+		for tp in tlist:
+			# A plain (non-MIS) carrier can read back stream id 0 with no PLS. Treat
+			# that as "no stream filter", the same rule the binary parser applies to
+			# 0,0,0, so the MIS filter and the service scan see an ordinary carrier.
+			if getattr(tp, "is_id", -1) == 0 and getattr(tp, "pls_code", 0) == 0:
+				tp.is_id = eDVBFrontendParametersSatellite.No_Stream_Id_Filter
+				tp.pls_mode = eDVBFrontendParametersSatellite.PLS_Gold
+		self.tmp_tplist = tlist
+		self.finishScan()
 
 	def prepareScanData(self, orb, pol, band, is_scan):
 		print("[Blindscan][prepareScanData] started")

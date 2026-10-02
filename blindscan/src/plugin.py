@@ -313,7 +313,9 @@ def BlindscanMain(session, close=None, **kwargs):
 		except:
 			pass
 
-	if BOX_MODEL != "octagon" and have_Support_Blindscan or BOX_MODEL == "dreambox":
+	# AB-COM (Pulse 4K): the main screen runs the driver seek itself (bsseek), so
+	# there is no "manufacturer utility vs hardware" choice to make.
+	if BOX_MODEL not in ("octagon", "abcom") and have_Support_Blindscan or BOX_MODEL == "dreambox":
 		menu = [(_("Utility from the manufacturer"), "manufacturer"), (_("Hardware type"), "hardware")]
 		def scanType(choice):
 			if choice:

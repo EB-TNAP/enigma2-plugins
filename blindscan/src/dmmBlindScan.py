@@ -18,8 +18,11 @@ from Tools.Transponder import ConvertToHumanReadable
 
 from . import _
 from .filters import TransponderFiltering
+from .bsconfig import BOX_MODEL
 
 XML_BLINDSCAN_DIR = "/tmp"
+
+from .bsseek import SeekPlanner, isRelock  # noqa: F401  (also declares config.misc.blindscan_* settings)
 
 
 def insertValues(xml, values):
@@ -207,6 +210,8 @@ MAX_STALL_RETRIES = 5
 
 
 class SatelliteTransponderSearchSupport:
+	stateScreen = None	# DmmBlindscanState unless the host overrides it (set below)
+
 	# Port of the satellite blindscan in Dreambox Screens/ScanSetup.py
 	# (SatelliteTransponderSearchSupport) to TNAP/OpenPLi enigma2.
 	#
@@ -323,6 +328,9 @@ class SatelliteTransponderSearchSupport:
 		if tuner_state == "LOCKED":
 			self.transponderLocked(state, d, cur_freq)
 			if self.auto_scan:
+				if self.parm is None:  # the planner ran out of intervals in the last range
+					self.scanFinished(state)
+					return
 				self.stall_retries = 0
 				self.last_fail_freq = None
 				self.updateProgress(state, cur_freq)
@@ -332,6 +340,16 @@ class SatelliteTransponderSearchSupport:
 		elif tuner_state == "LOSTLOCK" and self.auto_scan:
 			# lock was lost again before it could be read; carry on with the range
 			print("[dmmBlindscan][frontendStateChanged] LOSTLOCK, continuing range")
+			self.tuneNext()
+			self.timer.start(self.poll_ms, True)
+			return
+		elif self.auto_scan and self.planner:  # FAILED: this planned seek found nothing more
+			self.planner.onFail()
+			self.seekNextInterval()
+			if self.parm is None:
+				self.scanFinished(state)
+				return
+			self.updateProgress(state, None)
 			self.tuneNext()
 			self.timer.start(self.poll_ms, True)
 			return
@@ -375,6 +393,8 @@ class SatelliteTransponderSearchSupport:
 			print("[dmmBlindscan][transponderLocked] WARNING blind SR is < 0... skip")
 			if not self.auto_scan:
 				self.parm.frequency += self.parm.symbol_rate
+			else:
+				self.seekAfterLock(freq, 0)
 			return
 		parm = eDVBFrontendParametersSatellite()
 		parm.frequency = freq_round(freq, 250)
@@ -420,6 +440,13 @@ class SatelliteTransponderSearchSupport:
 			self.parm.frequency += self.parm.symbol_rate // 2
 
 		parm_list = self.runFilters([parm], self.__tlist)  # at most one transponder in, at most one out
+		if parm_list and self.planner and self.isRelock(parm_list[0]):
+			# The hybrid planner seeks some spectrum more than once (retry, gap seeks,
+			# the driver's ~35 MHz look-back), so the driver can lock the same carrier
+			# again. That repeat is an artefact of the planner, not a second transponder,
+			# so it is dropped here whatever "Disable remove duplicates" is set to.
+			print("[dmmBlindscan][hybrid] re-lock of %d %d kS/s, not added again" % (parm_list[0].frequency // 1000, parm_list[0].symbol_rate // 1000))
+			parm_list = []
 		if parm_list:
 			self.__tlist.append(parm_list[0])
 			bm = state.getConstellationBitmap(5)
@@ -432,6 +459,8 @@ class SatelliteTransponderSearchSupport:
 				state["list"].setIndex(0)
 		else:
 			print("[dmmBlindscan][transponderLocked] transponder removed by filters, %s" % fstr)
+		if self.auto_scan:
+			self.seekAfterLock(freq, parm.symbol_rate)
 
 	def remainingKhz(self, bs_range, freq):
 		if freq is None:
@@ -480,6 +509,24 @@ class SatelliteTransponderSearchSupport:
 			state["progress"].setText(tmpstr)
 			state.setFinished()
 		self.releaseFrontend()
+
+	def isRelock(self, tp):
+		return isRelock(tp, self.__tlist)
+
+	def seekAfterLock(self, locked_freq, sr):
+		# Dreambox drivers keep their own seek position, so re-tuning the same
+		# request continues the seek. Elsewhere the SeekPlanner decides.
+		if not self.planner:
+			return
+		self.planner.onLock(locked_freq, sr)
+		self.seekNextInterval()
+
+	def seekNextInterval(self):
+		nxt = self.planner.next() if self.planner else None
+		if nxt is None:
+			self.parm = self.setNextRange()
+			return
+		self.parm.frequency, self.parm.symbol_rate = nxt
 
 	def tuneNext(self):
 		if self.parm is not None and self.frontend is not None:
@@ -535,6 +582,12 @@ class SatelliteTransponderSearchSupport:
 				parm.symbol_rate = (bs_range[1] - bs_range[0]) // 1000  # search width in MHz
 			else:
 				parm.symbol_rate = steps
+			self.planner = None
+			if self.auto_scan and self.seek_restart:
+				self.planner = SeekPlanner(bs_range[0], bs_range[1], self.is_c_band_scan, config.misc.blindscan_max_gap_seeks.value)
+				nxt = self.planner.next()
+				if nxt:
+					parm.frequency, parm.symbol_rate = nxt
 			parm.fec = eDVBFrontendParametersSatellite.FEC_Auto
 			parm.inversion = eDVBFrontendParametersSatellite.Inversion_Unknown
 			parm.polarisation = bs_range[2]
@@ -556,7 +609,9 @@ class SatelliteTransponderSearchSupport:
 			if cnt < self.current_range or freq is None:
 				mhz_done += mhz if cnt < self.current_range else 0
 				continue
-			if self.auto_scan and self.isInvertedRange(bs_range):
+			if self.planner:
+				done = mhz - self.planner.remaining() // 1000
+			elif self.auto_scan and self.isInvertedRange(bs_range):
 				done = (bs_range[1] - freq) // 1000
 			else:
 				done = (freq - bs_range[0]) // 1000
@@ -634,6 +689,10 @@ class SatelliteTransponderSearchSupport:
 
 		print("[dmmBlindscan][startSatelliteTransponderSearch] tunername", tunername)
 		self.auto_scan = nimmanager.nim_slots[self.feid].supportsBlindScan() or tunername.startswith('Si216')
+		# Dreambox drivers keep their own seek position; everything else gets
+		# their seeks planned explicitly (see SeekPlanner).
+		self.seek_restart = self.auto_scan and BOX_MODEL != "dreambox"
+		self.planner = None
 		if self.auto_scan or tunername == "Alps BSBE1 C01A/D01A." or (tunername != "BCM4501" and "BCM45" in tunername):
 			if not self.prepareFrontend():
 				print("[dmmBlindscan][startSatelliteTransponderSearch] couldn't allocate tuner %d for blindscan!" % self.feid)
@@ -689,7 +748,7 @@ class SatelliteTransponderSearchSupport:
 				tmpstr = _("Hardware blind scan is not supported by this tuner (%s)!") % tunername
 			self.session.open(MessageBox, tmpstr, MessageBox.TYPE_ERROR)
 			return
-		self.satellite_search_session = self.session.openWithCallback(self.satelliteTransponderSearchSessionClosed, DmmBlindscanState, tuner_no, tmpstr)
+		self.satellite_search_session = self.session.openWithCallback(self.satelliteTransponderSearchSessionClosed, self.stateScreen or DmmBlindscanState, tuner_no, tmpstr)
 		self.timer = eTimer()
 		self.timer.callback.append(self.updateStateSat)
 		self.timer.start(self.poll_ms, True)
@@ -1234,3 +1293,79 @@ class DmmBlindscan(ConfigListScreen, Screen, SatelliteTransponderSearchSupport, 
 		f.writelines(xml)
 		f.close()
 		return location
+
+
+# ---------------------------------------------------------------------------
+# Main-screen hand-off (AB-COM Pulse 4K). The main Blindscan menu collects the
+# settings; when Scan is pressed it hands off to this engine and its live
+# screen (found transponders and constellation as they lock), and gets the
+# found list back for its normal results / XML / service-scan flow.
+# ---------------------------------------------------------------------------
+
+class _Value(object):
+	def __init__(self, value):
+		self.value = value
+
+
+class DriverScanState(DmmBlindscanState):
+	"""The live search screen, closing by itself when the search is done so the
+	main screen's results list takes over. Red/Exit still cancels."""
+
+	def __init__(self, session, fe_num, text):
+		DmmBlindscanState.__init__(self, session, fe_num, text)
+		self.skinName = ["DmmBlindscanState", "SatBlindscanState2"]
+		self.post_action = 0	# close automatically when finished
+		self["key_green"].setText("")
+		self["post_action"].setText(_("The results list opens when the search is finished."))
+
+	def keyGreen(self):
+		pass
+
+
+class DriverScanController(SatelliteTransponderSearchSupport, TransponderFiltering):
+	stateScreen = DriverScanState
+
+	def __init__(self, session, feid, orb_pos, rf_start_mhz, rf_stop_mhz, downward, polarisations,
+			sr_min_msps, sr_max_msps, ku_band, on_finished):
+		self.session = session
+		self.feid = feid
+		self.orb_pos = orb_pos
+		self.is_c_band_scan = downward		# seek runs downwards in RF (inverting LNB)
+		self.rf_start = int(min(rf_start_mhz, rf_stop_mhz))
+		self.rf_stop = int(max(rf_start_mhz, rf_stop_mhz))
+		# The engine widens a driver range by 50 MHz inside these limits.
+		self.freq_limits = (10700, 12750) if ku_band else (self.rf_start, self.rf_stop)
+		self.sr_min = int(sr_min_msps or 0) * 1000000
+		self.sr_max = int(sr_max_msps or 0) * 1000000
+		self.on_finished = on_finished
+		self.known_transponders = []
+		self.dmmBlindscan = type("DriverScanConfig", (object,), {})()
+		self.dmmBlindscan.freq_start = _Value(self.rf_start)
+		self.dmmBlindscan.freq_stop = _Value(self.rf_stop)
+		self.dmmBlindscan.polarization = _Value(" and ".join(polarisations))	# engine matches "horizontal"/"vertical"
+		self.dmmBlindscan.system = _Value(eDVBFrontendParametersSatellite.System_DVB_S2)	# S2 requests lock DVB-S carriers too
+		self.dmmBlindscan.accuracy = _Value(2)
+
+	def start(self):
+		print("[dmmBlindscan][DriverScanController] orb %d, %d-%d MHz, pol '%s', SR %d-%d, downward %s" % (
+			self.orb_pos, self.rf_start, self.rf_stop, self.dmmBlindscan.polarization.value, self.sr_min, self.sr_max, self.is_c_band_scan))
+		self.startSatelliteTransponderSearch()
+
+	def runFilters(self, tplist, orig_tplist=None):
+		# Only the user's frequency and symbol rate window here; the main screen
+		# applies its own known-TP, duplicate, adjacent-satellite and MIS filters
+		# to the final list, exactly as for a binary scan.
+		out = []
+		for tp in tplist:
+			if not (self.rf_start * 1000 <= tp.frequency <= self.rf_stop * 1000):
+				continue
+			if (self.sr_min and tp.symbol_rate < self.sr_min) or (self.sr_max and tp.symbol_rate > self.sr_max):
+				continue
+			out.append(tp)
+		return out
+
+	def TransponderSearchFinished(self, user_aborted_scan=False):
+		tlist = list(self.tlist or [])
+		self.tlist = None
+		self.on_finished(tlist, user_aborted_scan)
+

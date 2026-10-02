@@ -35,6 +35,8 @@ elif fileExists("/proc/stb/info/boxtype") and not fileExists("/proc/stb/info/hwm
 			BOX_MODEL = "edision"
 		elif BOX_NAME.startswith("sf"):
 			BOX_MODEL = "octagon"
+		elif BOX_NAME.startswith("pulse4k"):
+			BOX_MODEL = "abcom" # AB-COM PULSe 4K / 4K mini: Hi3798MV200 + Si2166D, same SoC family as the SF8008
 		if p == 1 and BOX_NAME.startswith("sf"):
 			BOX_NAME = "sf8008-Supreme"
 		nimfile.close()
@@ -78,6 +80,8 @@ elif fileExists("/proc/stb/info/boxtype"):
 		BOX_NAME = str(model.lower())
 		if BOX_NAME == "ustym4kpro":
 			BOX_MODEL = "uclan"
+		elif BOX_NAME.startswith("pulse4k"):
+			BOX_MODEL = "abcom"
 
 	except:
 		pass
