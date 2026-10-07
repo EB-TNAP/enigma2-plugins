@@ -1,7 +1,7 @@
 from __future__ import print_function
 from .bsconfig import (BOX_MODEL, BOX_NAME, _blindscans2Nims, getAdapterFrontend, isGbbsNim, GBBS_BIN)
 import os
-from .bsdriver import supportsLowSymbolRate
+from .bsdriver import supportsLowSymbolRate, octagonLowSrCapable
 
 
 class _HardwareNotSupported(Exception):
@@ -114,9 +114,20 @@ def build_scan_command(tunername, bin_name,
         else:
             raise _ToolNotFound(tools)
     elif BOX_NAME.startswith("sf8008"):
+        # Si2166D and AVL62X1 (Supreme) both go through octagon-blindscan and
+        # hi-dvb.ko. Symbol rate arguments: below 100 = MS/s, the stock meaning;
+        # 100 and above = kS/s, understood only by the patched tool
+        # (patch-octagon-blindscan.py). Start symbol rate 0 therefore sends the
+        # low symbol rate floor in kS/s (100-1000) - offered in the menu only
+        # when octagonLowSrCapable() found the patched tool. Never send a bare
+        # 0 here: the stock tool would pass 0 kS/s to the driver unchecked.
         tools = "/usr/bin/octagon-blindscan"
+        if start_symbol == 0 and min_symrate_ksps and octagonLowSrCapable():
+            sr_min = max(100, int(min_symrate_ksps))
+        else:
+            sr_min = max(1, start_symbol)
         if os.path.exists(tools):
-            cmd = "octagon-blindscan %d %d %d %d %d %d %d %d %d 2100" % (temp_start_int_freq, temp_end_int_freq, start_symbol, stop_symbol, tab_pol[pol], tab_hilow[band], feid, nim_socket, is_c_band_scan)
+            cmd = "octagon-blindscan %d %d %d %d %d %d %d %d %d 2100" % (temp_start_int_freq, temp_end_int_freq, sr_min, stop_symbol, tab_pol[pol], tab_hilow[band], feid, nim_socket, is_c_band_scan)
         else:
             raise _ToolNotFound(tools)
     elif isGbbsNim(tunername):

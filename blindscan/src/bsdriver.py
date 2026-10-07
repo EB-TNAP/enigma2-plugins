@@ -7,7 +7,9 @@
 # carriers below 1 MS/s. It is not universally usable: it needs both a
 # blindscan binary that accepts --min=0 and a driver that exposes a symbol
 # rate floor to fall back on. On a box without those, offering 0 produces a
-# scan that silently finds nothing.
+# scan that silently finds nothing. Three kinds of evidence count: the AVL
+# driver's sysfs floor (Edision), gbbs v4 + patched dvb.ko (GigaBlue PnP NIMs),
+# and the kS/s-patched octagon-blindscan (SF8008, see octagonLowSrCapable()).
 #
 # So the option is gated on CAPABILITY, not on box model. The probe below asks
 # the running kernel whether the parameter is actually there. That is a better
@@ -116,8 +118,40 @@ def gbbsLowSrCapable():
 	return _gbbs_capable
 
 
+# --- Octagon SF8008 (HiSilicon hi-dvb.ko, Si2166D or AVL62X1) via octagon-blindscan
+# Again no sysfs knob: hi-dvb.ko passes whatever minimum symbol rate it is given
+# straight to the demod (Si2166D firmware seek or AVL62X1 blindscan engine) and
+# has no floor of its own. The limit was the stock octagon-blindscan, which
+# reads its symbol rate arguments as whole MS/s and multiplies by 1000, so 1000
+# kS/s was the lowest minimum it could ever ask for.
+# patch-octagon-blindscan.py changes that: an argument below 100 is still MS/s,
+# 100 and above is kS/s - so the stock command line keeps working and "250"
+# means 250 kS/s. The patched tool also prints kHz-precise frequencies when the
+# driver reports them (hi-dvb-khz.ko). The capability is the patched code
+# itself, found by its instruction bytes, so a stock tool hides the option.
+OCTAGON_BIN = "/usr/bin/octagon-blindscan"
+# bindscan_tune(): mov r2,r3 / cmp r2,#100 / movlt r1,#1000 / mullt r2,r1,r2
+_OCTAGON_KSPS_MARK = struct.pack("<4I", 0xE1A02003, 0xE3520064, 0xB3A01FFA, 0xB0020291)
+
+_octagon_capable = None
+
+
+def octagonLowSrCapable():
+	# Cached for the same reason as gbbsLowSrCapable(): it cannot change
+	# without replacing the binary, and it is asked on every list refresh.
+	global _octagon_capable
+	if _octagon_capable is None:
+		try:
+			with open(OCTAGON_BIN, "rb") as f:
+				_octagon_capable = _OCTAGON_KSPS_MARK in f.read()
+		except Exception:
+			_octagon_capable = False
+		print("[Blindscan][bsdriver] octagon-blindscan kS/s symbol rate patch: %s" % _octagon_capable)
+	return _octagon_capable
+
+
 def supportsLowSymbolRate():
-	return paramPath(CAPABILITY_PARAM) is not None or gbbsLowSrCapable()
+	return paramPath(CAPABILITY_PARAM) is not None or gbbsLowSrCapable() or octagonLowSrCapable()
 
 
 def hasLowSrLockTimeout():
