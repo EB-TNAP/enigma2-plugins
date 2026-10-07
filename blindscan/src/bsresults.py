@@ -83,7 +83,7 @@ class BlindscanResultsMixin:
 			disp_freq = self._displayFrequency(p)
 			disp_pol = self._displayPolarisation(p)
 			sysname = "DVB-S2X" if self.isS2X(p) else sysmap.get(p.system, "")
-			line = "%g%s %d %s %s" % (disp_freq / 1000.0, polmap.get(disp_pol, ""), p.symbol_rate // 1000, sysname, qammap.get(p.modulation, ""))
+			line = "%s%s %d %s %s" % (bsconfig.freqMHz(disp_freq), polmap.get(disp_pol, ""), p.symbol_rate // 1000, sysname, qammap.get(p.modulation, ""))
 			if p.is_id > eDVBFrontendParametersSatellite.No_Stream_Id_Filter:
 				line += " MIS %d" % p.is_id
 			if p.pls_code > 0:

@@ -42,7 +42,7 @@ class TransponderFiltering:
 				else:
 					t2mi_check = True # skip check
 				if (t.polarisation % 2) == (k.polarisation % 2) and \
-					abs(t.frequency - k.frequency) < (tolerance * multiplier) and \
+					abs(t.frequency - k.frequency) < self.freqWindow(t, k, tolerance * multiplier) and \
 					abs(t.symbol_rate - k.symbol_rate) < (tolerance * multiplier) and \
 					t.is_id == k.is_id and t.pls_code == k.pls_code and t.pls_mode == k.pls_mode and \
 					t2mi_check:
@@ -67,7 +67,7 @@ class TransponderFiltering:
 				else:
 					t2mi_check = True # skip check
 				if (t.polarisation % 2) == (k.polarisation % 2) and \
-					abs(t.frequency - k.frequency) < (tolerance * multiplier) and \
+					abs(t.frequency - k.frequency) < self.freqWindow(t, k, tolerance * multiplier) and \
 					abs(t.symbol_rate - k.symbol_rate) < (tolerance * multiplier) and \
 					t.is_id == k.is_id and t.pls_code == k.pls_code and t.pls_mode == k.pls_mode and \
 					t2mi_check:
@@ -89,7 +89,7 @@ class TransponderFiltering:
 				else:
 					t2mi_check = True # skip check
 				if (t.polarisation % 2) == (k.polarisation % 2) and \
-					abs(t.frequency - k.frequency) < (tolerance * multiplier) and \
+					abs(t.frequency - k.frequency) < self.freqWindow(t, k, tolerance * multiplier) and \
 					abs(t.symbol_rate - k.symbol_rate) < (tolerance * multiplier) and \
 					t.is_id == k.is_id and t.pls_code == k.pls_code and t.pls_mode == k.pls_mode and \
 					t2mi_check:
@@ -99,6 +99,17 @@ class TransponderFiltering:
 				self.tweakSR(t)
 				new_tplist.append(t)
 		return new_tplist
+
+	def freqWindow(self, t, k, stock):
+		"""How close (kHz) two carriers must be to count as the same transponder.
+		The stock 5 MHz merges SCPC carriers that sit closer than that. Use half
+		the larger symbol rate, at least 500 kHz and at most the stock 5 MHz.
+		When both frequencies are whole MHz (a tuner/driver that rounds), keep
+		at least +-1 MHz so one carrier reported as 11852 and 11853 still merges."""
+		window = max(500, max(t.symbol_rate, k.symbol_rate) // 2000)
+		if t.frequency % 1000 == 0 and k.frequency % 1000 == 0:
+			window = max(window, 1001)
+		return min(stock, window)
 
 	def tweakSR(self, t):
 		pull_sr_max = 4

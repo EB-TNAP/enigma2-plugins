@@ -17,7 +17,9 @@
 # needs no maintenance when a new model appears. A model string tells you what
 # the box is called; sysfs tells you what it can do.
 
+import fcntl
 import os
+import struct
 from glob import glob
 
 # The parameter whose presence defines the capability. If the driver exposes a
@@ -45,8 +47,83 @@ def paramPath(name):
 	return matches[0] if matches else None
 
 
+# --- GigaBlue gb7252 plug-and-play NIMs (TS3L10 / TS2L08) via gbbs -----------
+# Same idea, different evidence. There is no sysfs knob here: gbbs takes the
+# floor directly on its command line. What has to be true is
+#   1. /usr/bin/gbbs is v4 or later (accepts a decimal Msps floor and runs the
+#      separate sub-1 MS/s seek pass - v3 would read "0.35" as 0), and
+#   2. the running dvb.ko registers symbol_rate_min below 1 MS/s for the
+#      plug-in NIM. The vendor module says 1000000 and dvb-core then rejects
+#      every sub-1 MS/s tune ("symbol rate ... out of range"), so a scan
+#      would find carriers that can never be tuned. The patched module (see
+#      meta-local gigablue-dvb-modules bbappend) lowers it.
+# Both are checked on the live box, so a stock driver or an old gbbs simply
+# hides the option.
+GBBS_BIN = "/usr/bin/gbbs"
+GBBS_V4_MARK = b"GBBS_LOWSR"          # env var only gbbs v4+ knows about
+_GBBS_NIMS = (b"TS3L10", b"TS2L08")
+
+# struct dvb_frontend_info: char name[128]; u32 type, frequency_min,
+# frequency_max, frequency_stepsize, frequency_tolerance, symbol_rate_min,
+# symbol_rate_max, symbol_rate_tolerance, notifier_delay, caps  -> 168 bytes
+_FE_INFO_SIZE = 168
+FE_GET_INFO = (2 << 30) | (_FE_INFO_SIZE << 16) | (ord("o") << 8) | 61
+
+_gbbs_capable = None
+
+
+def _gbbsIsV4():
+	try:
+		with open(GBBS_BIN, "rb") as f:
+			return GBBS_V4_MARK in f.read()
+	except Exception:
+		return False
+
+
+def gbbsNimSymbolRateMin():
+	# Lowest symbol_rate_min any TS3L10/TS2L08 frontend reports, or None.
+	# Read-only open + FE_GET_INFO is allowed while enigma2 holds the frontend.
+	lowest = None
+	for path in sorted(glob("/dev/dvb/adapter*/frontend*")):
+		try:
+			fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+		except Exception:
+			continue
+		try:
+			buf = bytearray(_FE_INFO_SIZE)
+			fcntl.ioctl(fd, FE_GET_INFO, buf, True)
+			name = bytes(buf[:128]).split(b"\0")[0]
+			if any(n in name for n in _GBBS_NIMS):
+				srmin = struct.unpack_from("<I", buf, 128 + 20)[0]
+				if lowest is None or srmin < lowest:
+					lowest = srmin
+		except Exception:
+			pass
+		finally:
+			os.close(fd)
+	return lowest
+
+
+def gbbsLowSrCapable():
+	# Cached: the answer cannot change without a reboot (new driver / image),
+	# and this is asked on every setup-screen refresh.
+	global _gbbs_capable
+	if _gbbs_capable is None:
+		srmin = gbbsNimSymbolRateMin() if _gbbsIsV4() else None
+		_gbbs_capable = srmin is not None and srmin < 1000000
+		print("[Blindscan][bsdriver] gbbs low symbol rate: %s (gbbs v4: %s, NIM symbol_rate_min: %s)" % (
+			_gbbs_capable, _gbbsIsV4(), srmin))
+	return _gbbs_capable
+
+
 def supportsLowSymbolRate():
-	return paramPath(CAPABILITY_PARAM) is not None
+	return paramPath(CAPABILITY_PARAM) is not None or gbbsLowSrCapable()
+
+
+def hasLowSrLockTimeout():
+	# The lock timeout is a driver parameter (AVL). gbbs has nothing to set it
+	# on, so the menu entry is hidden there rather than shown and ignored.
+	return paramPath(LOCK_TIMEOUT_PARAM) is not None
 
 
 def readParam(name, default=None):

@@ -6,7 +6,9 @@ from Components.NimManager import nimmanager
 from Components.TuneTest import Tuner
 from Screens.MessageBox import MessageBox
 from time import time, strftime
+import os
 from . import bsconfig
+from .bsconfig import GBBS_BIN
 from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings
 from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
@@ -493,6 +495,7 @@ class BlindscanEngineMixin(object):
 				start_symbol=config.blindscan.start_symbol.value,
 				stop_symbol=config.blindscan.stop_symbol.value,
 				step_mhz_tbs5925=config.blindscan.step_mhz_tbs5925.value,
+				min_symrate_ksps=config.blindscan.min_symrate_ksps.value,
 			)
 		except _HardwareNotSupported:
 			self.session.open(MessageBox, not_support_text, MessageBox.TYPE_WARNING)
@@ -574,6 +577,7 @@ class BlindscanEngineMixin(object):
 				self.blindscan_container = None
 		except Exception:
 			pass
+		self.gbbsReset()
 		self.releaseFrontend()
 
 		if self.scan_aborted:
@@ -690,6 +694,18 @@ class BlindscanEngineMixin(object):
 		self.gbbs_pending = []
 		self.gbbs_partial = ""
 
+	def gbbsReset(self):
+		# Dropping the container SIGKILLs gbbs (eConsoleAppContainer::kill),
+		# so a cancelled scan never reaches its own SEEK_STOP and the driver's
+		# seek thread keeps the tuner: no signal until reboot. "gbbs reset"
+		# stops it. Harmless after a normal finish (the seek is already idle).
+		if not getattr(self, "gbbs_scan", False) or not os.path.exists(GBBS_BIN):
+			return
+		try:
+			os.system("%s reset %d >/dev/null 2>&1" % (GBBS_BIN, self.feid))
+		except Exception as e:
+			print("[Blindscan][gbbs] reset failed: %s" % e)
+
 	def gbbsLiveUpdate(self, text):
 		lines = (self.gbbs_partial + text).split('\n')
 		self.gbbs_partial = lines.pop()  # keep an unterminated line for the next chunk
@@ -734,15 +750,21 @@ class BlindscanEngineMixin(object):
 		out.append("# %s\n" % strftime("%A, %d %B %Y, %H:%M:%S"))
 		out.append("# Box: %s   Tuner: %s\n" % (BOX_NAME, tuner))
 		out.append("# Satellite: %s (%s)\n" % (self.sat_name, pos_name))
-		out.append("# Range: %d - %d MHz   Symbol rate: %d - %d MS/s   Scan time: %d:%02d\n" % (
-			self.start_freq, self.end_freq, max(1, config.blindscan.start_symbol.value), config.blindscan.stop_symbol.value,
+		if config.blindscan.start_symbol.value == 0 and supportsLowSymbolRate():
+			sr_from = "%g" % (config.blindscan.min_symrate_ksps.value / 1000.0)
+		else:
+			sr_from = "%d" % max(1, config.blindscan.start_symbol.value)
+		out.append("# Range: %d - %d MHz   Symbol rate: %s - %d MS/s   Scan time: %d:%02d\n" % (
+			self.start_freq, self.end_freq, sr_from, config.blindscan.stop_symbol.value,
 			int(time() - self.start_time) // 60, int(time() - self.start_time) % 60))
 		out.append("# %d carriers found, %d of them DVB-S2X. Every carrier the tuner locked is listed,\n" % (len(self.gbbs_log), n_s2x))
-		out.append("# before the known/duplicate/adjacent-satellite filters. Frequencies are to the nearest MHz.\n")
+		precise = any(x[0] % 1000 for x in self.gbbs_log)
+		out.append("# before the known/duplicate/adjacent-satellite filters. Frequencies are %s.\n" % (
+			"in kHz (patched dvb.ko)" if precise else "to the nearest MHz"))
 		out.append("# DVB-S2X carriers are tuned and scanned as DVB-S2 by enigma2.\n#\n")
 		out.append("# %-10s %-3s %-9s %-8s %-7s %-5s %s\n" % ("Freq(MHz)", "Pol", "SR(kS/s)", "System", "Mod", "FEC", "ISI"))
 		for f, p, sr, sysname, mod, fec, isi in sorted(self.gbbs_log, key=lambda x: (x[0], x[1], x[6])):
-			out.append("  %-10d %-3s %-9d %-8s %-7s %-5s %s\n" % (f // 1000, p, sr // 1000, sysname, mod, fec, isi))
+			out.append("  %-10s %-3s %-9d %-8s %-7s %-5s %s\n" % (bsconfig.freqMHz(f), p, sr // 1000, sysname, mod, fec, isi))
 		try:
 			with open(location, "w") as fd:
 				fd.writelines(out)
@@ -863,6 +885,7 @@ class BlindscanEngineMixin(object):
 					self.blindscan_container = None
 			except Exception:
 				pass
+			self.gbbsReset()
 			self.releaseFrontend()
 			self.tmp_tplist = []
 			import gc

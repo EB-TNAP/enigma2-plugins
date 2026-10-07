@@ -152,13 +152,22 @@ _blindscans2Nims = ('TBS-5925', 'DVBS2BOX', 'M88DS3103')
 # gbbs, which drives the SiLabs firmware channel-seek engine inside GigaBlue's
 # dvb.ko through /dev/blindscan0 (ioctls 0x6e-0x72). The stock
 # gigablue_blindscan cannot scan them: it ignores the tuner index and always
-# peak-scans FBC tuner A. gbbs reports DVB-S, DVB-S2 and DVB-S2X, SR 1-45 MS/s.
+# peak-scans FBC tuner A. gbbs reports DVB-S, DVB-S2 and DVB-S2X, SR 1-45 MS/s
+# (down to 0.25 MS/s with the patched dvb.ko), frequencies in kHz with
+# patch-dvb-seekfreq.py, whole MHz without it.
 _gbbsNims = ('TS3L10', 'TS2L08')  # matched as substrings of nim.description
 GBBS_BIN = "/usr/bin/gbbs"
 
 
 def isGbbsNim(description):
 	return BOX_MODEL == "gigablue" and any(x in (description or "") for x in _gbbsNims)
+
+
+def freqMHz(khz):
+	"""kHz -> MHz text for lists and files: 11837 for whole MHz, 11837.25 when
+	the blindscan reported kHz (gbbs with the patched dvb.ko). %g is not used
+	because it keeps only 6 digits (11837250 kHz -> 11837.2)."""
+	return ("%.3f" % (khz / 1000.0)).rstrip("0").rstrip(".")
 
 defaults = {"search_type": "transponders",
 	"user_defined_lnb_inversion": False,

@@ -1,6 +1,7 @@
 from __future__ import print_function
 from .bsconfig import (BOX_MODEL, BOX_NAME, _blindscans2Nims, getAdapterFrontend, isGbbsNim, GBBS_BIN)
 import os
+from .bsdriver import supportsLowSymbolRate
 
 
 class _HardwareNotSupported(Exception):
@@ -18,7 +19,8 @@ def build_scan_command(tunername, bin_name,
                        pol, band, tab_pol, tab_hilow,
                        feid, nim_socket,
                        is_c_band_scan, c_band_lo_freq, universal_lo_freq,
-                       orb, start_symbol, stop_symbol, step_mhz_tbs5925):
+                       orb, start_symbol, stop_symbol, step_mhz_tbs5925,
+                       min_symrate_ksps=None):
     """
     Build the blindscan binary command for the current hardware.
 
@@ -122,9 +124,15 @@ def build_scan_command(tunername, bin_name,
         #   gbbs start_if end_if sr_min sr_max pol(0=H,1=V) band(0=low,1=high) feid
         # Output uses the vuplus_blindscan line format with the universal LO
         # added, so C-band / user LNB conversion in bsresults works unchanged.
-        # SR floor is 1 MS/s (start_symbol 0 is an AVL-driver feature only).
+        # SR floor is 1 MS/s unless gbbs v4 and the patched dvb.ko allow
+        # sub-1 MS/s (start_symbol 0 plus the low symbol rate floor setting);
+        # gbbs v4 takes the floor as a decimal MS/s value.
+        if start_symbol == 0 and min_symrate_ksps and supportsLowSymbolRate():
+            sr_min = "%g" % (min_symrate_ksps / 1000.0)
+        else:
+            sr_min = "%d" % max(1, start_symbol)
         if os.path.exists(GBBS_BIN):
-            cmd = "%s %d %d %d %d %d %d %d" % (GBBS_BIN, temp_start_int_freq, temp_end_int_freq, max(1, start_symbol), stop_symbol, tab_pol[pol], tab_hilow[band], feid)
+            cmd = "%s %d %d %s %d %d %d %d" % (GBBS_BIN, temp_start_int_freq, temp_end_int_freq, sr_min, stop_symbol, tab_pol[pol], tab_hilow[band], feid)
         else:
             raise _ToolNotFound(GBBS_BIN)
     elif BOX_MODEL == "gigablue":

@@ -12,7 +12,7 @@ from time import strftime
 import fcntl
 import os
 import struct
-from .bsconfig import Lastrotorposition
+from .bsconfig import Lastrotorposition, freqMHz
 
 VERIFY_DEBUG_LOG = "/tmp/blindscan_verify.log"
 
@@ -243,10 +243,12 @@ class OrbitalPositionIdentifier:
 			eDVBFrontendParametersSatellite.Polarisation_Vertical: "V",
 			eDVBFrontendParametersSatellite.Polarisation_CircularLeft: "L",
 			eDVBFrontendParametersSatellite.Polarisation_CircularRight: "R"}
-		return "%g %s %d" % (parm.frequency / 1000.0, pol_table.get(parm.polarisation, "?"), parm.symbol_rate // 1000)
+		return "%s %s %d" % (freqMHz(parm.frequency), pol_table.get(parm.polarisation, "?"), parm.symbol_rate // 1000)
 
 	def buildTuple(self, parm):
-		tp = [parm.frequency // 1000, parm.symbol_rate // 1000, parm.polarisation, parm.fec,
+		# MHz as a float: TuneTest rounds frequency * 1000 to kHz, so a carrier the
+		# blindscan reported to the kHz is tuned there, not truncated to the MHz.
+		tp = [parm.frequency / 1000.0, parm.symbol_rate // 1000, parm.polarisation, parm.fec,
 			parm.inversion, parm.orbital_position, parm.system, parm.modulation, parm.rolloff,
 			parm.pilot, parm.is_id, parm.pls_mode, parm.pls_code]
 		if hasattr(parm, "t2mi_plp_id"):

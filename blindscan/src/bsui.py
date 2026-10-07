@@ -11,7 +11,7 @@ from time import time
 import os
 from . import bsconfig
 from .bsconfig import (BOX_MODEL, BOX_NAME, XML_BLINDSCAN_DIR, _unsupportedNims, Lastrotorposition)
-from .bsdriver import supportsLowSymbolRate
+from .bsdriver import supportsLowSymbolRate, hasLowSrLockTimeout
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebug
 
@@ -318,7 +318,8 @@ class BlindscanUIMixin(object):
 			self._lowSrShown = self.lowSrEntriesWanted()
 			if self._lowSrShown:
 				self.list.append(getConfigListEntry(_("Low symbol rate floor (kS/s)"), config.blindscan.min_symrate_ksps, _('The narrowest carrier the driver will look for. Set this below the narrowest carrier you expect, not just under it: a 360 kS/s carrier can be missed entirely at a floor of 300 and found at 200. Lower values make the scan considerably slower.')))
-				self.list.append(getConfigListEntry(_("Low symbol rate lock timeout (s)"), config.blindscan.low_sr_lock_seconds, _('How long to wait for a carrier below 1 MS/s to lock. These take far longer than normal transponders - 20 seconds is common and a minute happens. Too low and the transponder is found but never scanned; too high and unlockable ghosts slow the whole scan.')))
+				if hasLowSrLockTimeout():
+					self.list.append(getConfigListEntry(_("Low symbol rate lock timeout (s)"), config.blindscan.low_sr_lock_seconds, _('How long to wait for a carrier below 1 MS/s to lock. These take far longer than normal transponders - 20 seconds is common and a minute happens. Too low and the transponder is found but never scanned; too high and unlockable ghosts slow the whole scan.')))
 			self.list.append(getConfigListEntry(_("Scan stop symbolrate"), config.blindscan.stop_symbol, _('Symbol rate values are in megasymbols; enter a value between 2 and 45')))
 			self.list.append(getConfigListEntry(_("Clear before scan"), config.blindscan.clearallservices, _('If you select "yes" all channels on the satellite being search will be deleted before starting the current search, yes (keep feeds) means the same but hold all feed services/transponders.')))
 			self.list.append(getConfigListEntry(_("Only free scan"), config.blindscan.onlyFTA, _('If you select "yes" the scan will only save channels that are not encrypted; "no" will find encrypted and non-encrypted channels.')))
@@ -656,7 +657,7 @@ class BlindscanUIMixin(object):
 				p.Modulation_16APSK: "16APSK",
 				p.Modulation_32APSK: "32APSK"}
 			sysname = "DVB-S2X" if self.isS2X(p) else sys.get(p.system, "")
-			tp_str = "%g%s %d FEC %s %s %s" % (p.frequency / 1000.0, pol.get(p.polarisation, ""), p.symbol_rate // 1000, fec.get(p.fec, ""), sysname, qam.get(p.modulation, ""))
+			tp_str = "%s%s %d FEC %s %s %s" % (bsconfig.freqMHz(p.frequency), pol.get(p.polarisation, ""), p.symbol_rate // 1000, fec.get(p.fec, ""), sysname, qam.get(p.modulation, ""))
 			if p.is_id > eDVBFrontendParametersSatellite.No_Stream_Id_Filter:
 				tp_str += " MIS %d" % p.is_id
 			if p.pls_code > 0:
