@@ -9,13 +9,24 @@ from time import time, strftime
 import os
 from . import bsconfig
 from .bsconfig import GBBS_BIN
-from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings
+from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings, octagonLowSrCapable
 from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
 from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebugException
 from .bsseek import useDriverSeek
+from . import bsdropped
+
+# Blindscan tool whose driver logs carriers it drops at the confirm stage
+# ("bs_drop:" lines from the patched SF8008 hi-dvb.ko). Only passes run with
+# this tool get a /tmp/blindscan_dropped_<satellite>.txt report.
+DROPPED_REPORT_TOOL = "octagon-blindscan"
+
+# Kernel log line printed by hi-dvb.ko (AVL62X1) at the end of each blindscan
+# segment; shown live on the scan panel as the current scan step.
+import re as _re
+_STEP_RE = _re.compile(r"Scanning (\d+) MHz to (\d+) MHz\.\s+Found (\d+) carriers")
 
 
 class BlindscanEngineMixin(object):
@@ -191,11 +202,22 @@ class BlindscanEngineMixin(object):
 
 		self.full_data = ""
 		self.resetGbbsState()
+		self.resetDroppedState()
+		self.stopStepMonitor()
+		self.step_start_symbol = None
+		self.dual_pass_of = {}	# id(parm) -> (parm, start symbol rate of its pass)
 		self.total_list = []
 		for x in tmp_list:
 			for y in tmp_pol:
 				for z in tmp_band:
-					self.total_list.append([x, y, z])
+					if self.useDualSrPass():
+						# SF8008 AVL62X1 low symbol rate: the same window twice,
+						# once at 1 MS/s and up, once in low symbol rate mode.
+						# Duplicates are merged by removeDuplicateTransponders().
+						self.total_list.append([x, y, z, 1])
+						self.total_list.append([x, y, z, 0])
+					else:
+						self.total_list.append([x, y, z])
 					print("[Blindscan][doRun] add scan item: ", x, ", ", y, ", ", z)
 
 		self.max_count = len(self.total_list)
@@ -320,6 +342,7 @@ class BlindscanEngineMixin(object):
 		self.sat_name = orb[1]
 		self.feid = int(self.scan_nims.value)
 		self.adjust_freq = False	# the driver reports real RF, nothing to convert
+		self.resetDroppedState()	# no dropped-carrier report on this path
 		self.panel = None
 		self.scan_aborted = False
 		rf_start, rf_stop, downward = self.driverScanRange()
@@ -492,7 +515,7 @@ class BlindscanEngineMixin(object):
 				c_band_lo_freq=self.c_band_lo_freq,
 				universal_lo_freq=self.universal_lo_freq,
 				orb=orb[0],
-				start_symbol=config.blindscan.start_symbol.value,
+				start_symbol=self.stepStartSymbol(),
 				stop_symbol=config.blindscan.stop_symbol.value,
 				step_mhz_tbs5925=config.blindscan.step_mhz_tbs5925.value,
 				min_symrate_ksps=config.blindscan.min_symrate_ksps.value,
@@ -518,7 +541,13 @@ class BlindscanEngineMixin(object):
 		self.thisRun.append(int(temp_end_int_freq))
 		self.thisRun.append(int(tab_hilow[band]))
 
+		# Dropped-carrier report: remember how to turn this pass's IF readings
+		# back into transponder frequencies. The kernel-log marker itself is
+		# written at the moment the tool is launched (here, or asyncBlindScan).
+		self.prepareDroppedPass(orb, pol, band, self.cmd or cmd)
+
 		if not self.cmd:
+			self.markDroppedPass()
 			self.blindscan_container = eConsoleAppContainer()
 			self.blindscan_container.appClosed.append(self.blindscanContainerClose)
 			self.blindscan_container.dataAvail.append(self.blindscanContainerAvail)
@@ -539,7 +568,7 @@ class BlindscanEngineMixin(object):
 		if display_pol == "vertical":
 			display_pol = _("vertical")
 
-		tmpmes = _("Tp count = (%d)   Scan Steps = %d of %d --%s\nSatellite: %s\nSearching: %d - %d MHz (%d - %d SR) ") %(len(self.tmp_tplist), self.running_count, self.max_count, display_pol, orb[1], status_box_start_freq, status_box_end_freq, config.blindscan.start_symbol.value, config.blindscan.stop_symbol.value)
+		tmpmes = _("Tp count = (%d)   Scan Steps = %d of %d --%s\nSatellite: %s\nSearching: %d - %d MHz (%d - %d SR) ") %(len(self.tmp_tplist), self.running_count, self.max_count, display_pol, orb[1], status_box_start_freq, status_box_end_freq, self.stepStartSymbol(), config.blindscan.stop_symbol.value)
 		if not self.user_defined_lnb_scan:
 			self.start_freq = self.blindscan_start_frequency # Start Freq. key for ServiceScan
 			self.end_freq = self.blindscan_stop_frequency # Stop freq. key for ServiceScan
@@ -565,8 +594,12 @@ class BlindscanEngineMixin(object):
 			parm = self._parseResultLine(data)
 			if parm is not None:
 				self.tmp_tplist.append(parm)
+				if getattr(self, "step_start_symbol", None) is not None:
+					self.dual_pass_of[id(parm)] = (parm, self.step_start_symbol)
 				if self.gbbs_scan:
 					self.logGbbsTransponder(parm, data)
+		self.collectDroppedPass()
+		self.tmp_tplist = self.mergeDualPassDuplicates(self.tmp_tplist)
 		# Interim found-transponder list, refreshed after each step completes.
 		# Shown in amber to signal the scan is still running (not the final result).
 		if self.panel:
@@ -774,6 +807,223 @@ class BlindscanEngineMixin(object):
 		print("[Blindscan][writeGbbsLog] %d carriers written to %s" % (len(self.gbbs_log), location))
 		return location
 
+	# --- carriers dropped by the driver (SF8008 AVL62X1) ----------------------
+	# The patched hi-dvb.ko leaves carriers that fail blindscan confirmation out
+	# of its results and logs each one as "bs_drop: <IF kHz> <SR> <0=S 1=S2>".
+	# The driver knows nothing of satellite, polarisation or LOF, so each pass
+	# drops a marker into the kernel log when the tool starts, collects the
+	# lines after it when the tool exits, and finishScan() writes one
+	# human-readable /tmp/blindscan_dropped_<satellite>.txt per satellite.
+
+	def resetDroppedState(self):
+		self.dropped_reports = {}   # orbital position -> bsdropped.DroppedReport
+		self.dropped_pass = None    # (pol letter, band, lof MHz, inverted) of the running pass
+		self.dropped_tag = None     # kernel-log marker of the running pass
+		self.dropped_files = []     # [(path, count)] written by finishScan()
+
+	def droppedPassLof(self, pol, band):
+		"""LOF (MHz) and spectrum inversion for this pass, by the same LNB rules
+		prepareScanData() uses to build the IF range."""
+		if self.is_c_band_scan:
+			return self.c_band_lo_freq, True
+		if self.is_c_band_5750_scan:
+			return self.c_band_5750_lo_freq, True
+		if self.is_c_band_bandstack_scan:
+			return (self.c_band_lo_freq if pol == "vertical" else self.c_band_5750_lo_freq), True
+		if self.user_defined_lnb_scan:
+			return self.user_defined_lnb_lo_freq, bool(config.blindscan.user_defined_lnb_inversion.value)
+		return self.universal_lo_freq[band], False
+
+	def droppedPolLetter(self, pol):
+		"""H/V, or L/R when the user scans a circular LNB (same mapping as the
+		status box in prepareScanData)."""
+		setting = int(config.blindscan.polarization.value)
+		if setting == eDVBFrontendParametersSatellite.Polarisation_CircularRight:
+			return "R"
+		if setting == eDVBFrontendParametersSatellite.Polarisation_CircularLeft:
+			return "L"
+		if setting == eDVBFrontendParametersSatellite.Polarisation_CircularRight + 2:
+			return "L" if pol == "horizontal" else "R"
+		return "H" if pol == "horizontal" else "V"
+
+	def prepareDroppedPass(self, orb, pol, band, cmd):
+		self.dropped_pass = None
+		self.dropped_tag = None
+		if not hasattr(self, "dropped_reports"):
+			self.resetDroppedState()
+		if DROPPED_REPORT_TOOL not in (cmd or ""):
+			return
+		try:
+			lof, inverted = self.droppedPassLof(pol, band)
+			self.dropped_pass = (self.droppedPolLetter(pol), band, lof, inverted)
+			if orb[0] not in self.dropped_reports:
+				tuner = nimmanager.nim_slots[self.feid].friendly_full_description
+				self.dropped_reports[orb[0]] = bsdropped.DroppedReport(orb[1], tuner=tuner, orbpos=orb[0])
+		except Exception as e:
+			print("[Blindscan][dropped] cannot prepare pass: %s" % str(e))
+			self.dropped_pass = None
+
+	def markDroppedPass(self):
+		info = getattr(self, "dropped_pass", None)
+		if info:
+			self.dropped_tag = bsdropped.mark_pass()
+			self.startStepMonitor(info[2], info[3])
+
+	def collectDroppedPass(self):
+		self.stopStepMonitor()
+		info = getattr(self, "dropped_pass", None)
+		self.dropped_pass = None
+		if not info:
+			return
+		rep = self.dropped_reports.get(self.orb_position)
+		if rep is None:
+			return
+		pol, band, lof, inverted = info
+		try:
+			drops = rep.add_pass(pol, band, lof, self.dropped_tag, inverted=inverted)
+			print("[Blindscan][dropped] %s %s pass: %d carrier(s) dropped by the driver" % (pol, band, len(drops)))
+		except Exception as e:
+			print("[Blindscan][dropped] cannot collect pass: %s" % str(e))
+
+	def writeDroppedReports(self):
+		files = []
+		for rep in getattr(self, "dropped_reports", {}).values():
+			if not rep.passes:
+				continue
+			path = rep.write()
+			if path:
+				count = rep.droppedCount()
+				print("[Blindscan][dropped] %d dropped carrier(s) written to %s" % (count, path))
+				files.append((path, count))
+		return files
+
+	def droppedNote(self):
+		note = ""
+		for path, count in getattr(self, "dropped_files", []):
+			if count:
+				note += _("\n\n%d detected carrier(s) failed confirmation and were dropped:\n%s") % (count, path)
+		return note
+
+	# --- SF8008 AVL62X1: dual symbol rate pass --------------------------------
+	# In low symbol rate mode (start symbol rate 0) the AVL62X1 blindscan engine
+	# searches every segment far more finely, and carriers it found reliably at
+	# a 1 MS/s floor go missing - on 101W the 3.2 and 4.8 MS/s pair at
+	# 11804H/11810H, consistently. Edision's AVL driver showed the same loss
+	# for the same pair. So with start symbol rate 0 each pol/band window is
+	# scanned twice, 1 MS/s and up first, then low symbol rate, and the two
+	# result sets are merged by the normal duplicate filter. The 1 MS/s pass is
+	# short (about a minute and a half for the whole Ku band on 101W).
+
+	def useDualSrPass(self):
+		if config.blindscan.start_symbol.value != 0 or not BOX_NAME.startswith("sf8008"):
+			return False
+		if not octagonLowSrCapable():
+			return False
+		try:
+			nim = nimmanager.nim_slots[int(self.scan_nims.value)]
+			return "AVL62X1" in (nim.description or "").upper()
+		except Exception:
+			return False
+
+	def mergeDualPassDuplicates(self, tplist):
+		"""Collapse carriers both passes of a dual symbol rate scan reported.
+
+		Runs regardless of the 'remove duplicate transponders' setting, which is
+		off by default: that setting is about carriers from one scan, and these
+		are the same carrier measured twice. Only pairs from DIFFERENT passes
+		are compared - each pass is already de-duplicated by the driver - so
+		two real neighbouring carriers from one pass are never merged.
+
+		Match: same polarisation, symbol rate within 1% (min 5 kS/s), frequency
+		within half the symbol rate (min 1 MHz, max 5 MHz). The 1 MHz floor is
+		needed: on 101W the 1 MS/s pass reported 12163707 and the low pass
+		12163006 for the same 1250 kS/s carrier. The low symbol rate pass's
+		entry is kept; its frequencies are the ones that tune."""
+		tags = getattr(self, "dual_pass_of", None)
+		if not tags:
+			return tplist
+		low = [t for t in tplist if tags.get(id(t), (None, None))[1] == 0]
+		if not low:
+			return tplist
+		out = []
+		for t in tplist:
+			if tags.get(id(t), (None, None))[1] == 1:
+				dup = False
+				for k in low:
+					sr_tol = max(5000, max(t.symbol_rate, k.symbol_rate) // 100)
+					f_win = min(5000, max(1000, max(t.symbol_rate, k.symbol_rate) // 2000))
+					if t.polarisation == k.polarisation and \
+						abs(t.symbol_rate - k.symbol_rate) <= sr_tol and \
+						abs(t.frequency - k.frequency) <= f_win:
+						dup = True
+						break
+				if dup:
+					print("[Blindscan][dual] %d/%d (1 MS/s pass) merged into the low symbol rate pass" % (t.frequency, t.symbol_rate))
+					tags.pop(id(t), None)
+					continue
+			out.append(t)
+		return out
+
+	def stepStartSymbol(self):
+		"""Start symbol rate for the running step: the per-step value of a dual
+		pass (1, then 0), otherwise the configured one."""
+		sr = getattr(self, "step_start_symbol", None)
+		return config.blindscan.start_symbol.value if sr is None else sr
+
+	# --- live scan step on the panel (SF8008 AVL62X1) --------------------------
+	# hi-dvb.ko prints "Scanning <IF> MHz to <IF> MHz.  Found <n> carriers." to
+	# the kernel log as each blindscan segment completes. A private /dev/kmsg
+	# reader (its own file position, so dmesg and other readers are unaffected)
+	# is drained once a second from updateElapsed() and the newest segment is
+	# shown, converted to transponder frequencies with the pass's LOF.
+
+	def startStepMonitor(self, lof, inverted):
+		self.stopStepMonitor()
+		self.step_lof = (lof, inverted)
+		self.step_line = ""
+		try:
+			fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+			os.lseek(fd, 0, os.SEEK_END)
+			self.step_fd = fd
+		except Exception as e:
+			print("[Blindscan][step] cannot open /dev/kmsg: %s" % str(e))
+
+	def stopStepMonitor(self):
+		fd = getattr(self, "step_fd", None)
+		self.step_fd = None
+		self.step_line = ""
+		if fd is not None:
+			try:
+				os.close(fd)
+			except Exception:
+				pass
+
+	def pollStepMonitor(self):
+		fd = getattr(self, "step_fd", None)
+		if fd is None:
+			return
+		latest = None
+		for i in range(200):  # bounded: at most a burst of records per second
+			try:
+				rec = os.read(fd, 8192)
+			except OSError as e:
+				if e.errno == 32:  # EPIPE: records overwritten, just carry on
+					continue
+				break  # EAGAIN: nothing more for now
+			if not rec:
+				break
+			for m in _STEP_RE.finditer(rec.decode("utf-8", "replace")):
+				latest = m
+		if latest is None:
+			return
+		lof, inverted = self.step_lof
+		a, b = int(latest.group(1)), int(latest.group(2))
+		if inverted:
+			lo, hi = lof - b, lof - a
+		else:
+			lo, hi = lof + a, lof + b
+		self.step_line = _("Scan step: %d - %d MHz   (found %s)") % (lo, hi, latest.group(3))
+
 	# --- rotor settle timing, borrowed from PositionerSetup (ui.py) ---------
 	# PositionerSetup does not trust isRotorMoving() either; it estimates the
 	# travel time from the LNB's configured turning speed and waits that long
@@ -838,6 +1088,8 @@ class BlindscanEngineMixin(object):
 		orb = self.total_list[self.running_count][0]
 		pol = self.total_list[self.running_count][1]
 		band = self.total_list[self.running_count][2]
+		step = self.total_list[self.running_count]
+		self.step_start_symbol = step[3] if len(step) > 3 else None
 		self.running_count += 1
 		is_scan = (self.running_count == self.max_count)
 		print("[Blindscan][runStep] %d/%d [%d][%s][%s]" % (self.running_count, self.max_count, orb[0], pol, band))
@@ -863,6 +1115,10 @@ class BlindscanEngineMixin(object):
 			text = first + timestr + "\n" + rest
 		else:
 			text = base + timestr
+		self.pollStepMonitor()
+		step = getattr(self, "step_line", "")
+		if step:
+			text = text.rstrip() + "\n" + step
 		try:
 			self.panel["progress"].setText(text)
 		except Exception:
@@ -879,6 +1135,7 @@ class BlindscanEngineMixin(object):
 		if user_cancelled:
 			self.scan_aborted = True
 			self.stepTimer.stop()
+			self.stopStepMonitor()
 			try:
 				if self.blindscan_container is not None:
 					self.blindscan_container.sendCtrlC()
@@ -911,6 +1168,15 @@ class BlindscanEngineMixin(object):
 			self.gbbs_log_file = self.writeGbbsLog()
 			if self.gbbs_log_file:
 				self.ident_note += _("\nAll carriers incl. DVB-S2X: %s") % self.gbbs_log_file
+
+		# Carriers the driver dropped at the confirm stage, one /tmp file per
+		# satellite. Written before the filters below, which never see them.
+		self.dropped_files = self.writeDroppedReports()
+		if self.dropped_files:
+			try:
+				self.ident_note += self.droppedNote()
+			except Exception:
+				pass
 
 		if self._had_raw_results:
 			self.tmp_tplist = self.correctBugsCausedByDriver(self.tmp_tplist)
@@ -970,9 +1236,12 @@ class BlindscanEngineMixin(object):
 				msg = _("No new transponders found! \n\nOnly transponders already listed in lamedb channel file \nhave been found for those search parameters!")
 			if getattr(self, "gbbs_log_file", None):
 				msg += _("\n\nAll carriers found (incl. DVB-S2X) are listed in %s") % self.gbbs_log_file
+			msg += self.droppedNote()
 			self.session.openWithCallback(self.callbackNone, MessageBox, msg, MessageBox.TYPE_INFO, timeout=60)
 		else:
 			msg = _("No transponders were found for those search parameters!")
+			# Every detection may have failed confirmation - point at the list.
+			msg += self.droppedNote()
 			self.session.openWithCallback(self.callbackNone, MessageBox, msg, MessageBox.TYPE_INFO, timeout=60)
 			self.tmp_tplist = []
 
@@ -982,6 +1251,7 @@ class BlindscanEngineMixin(object):
 			return
 		print("[Blindscan][asyncBlindScan] closing frontend and starting blindscan")
 		self.frontend.closeFrontend() # close because blindscan-s2 does not like to be open
+		self.markDroppedPass()
 		self.blindscan_container = eConsoleAppContainer()
 		self.blindscan_container.appClosed.append(self.blindscanContainerClose)
 		self.blindscan_container.dataAvail.append(self.blindscanContainerAvail)
