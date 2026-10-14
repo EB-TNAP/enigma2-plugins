@@ -467,6 +467,12 @@ def format_dish_monitor_text(monitor, history_width=0):
 	for slot in slots:
 		letter = _TUNER_LETTERS[slot] if slot < len(_TUNER_LETTERS) else str(slot)
 		reading = monitor.read(slot)  # also records this sample into history
+		if reading is not None and reading.get("paused"):
+			line = "Tuner %s  --  scanning (tuner in use by blindscan)" % letter
+			if history_width:
+				line += "  |%s|" % (" " * history_width)
+			lines.append(line)
+			continue
 		if reading is None or not reading["available"]:
 			line = "Tuner %s  --  device not available" % letter
 			if history_width:
