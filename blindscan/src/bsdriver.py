@@ -150,8 +150,57 @@ def octagonLowSrCapable():
 	return _octagon_capable
 
 
+# --- Vu+ Zero 4K (Si2166 + RT710) via vuplus_si2166_blindscan ---------------
+# The stock vendor binary takes the symbol rate floor only in whole MS/s (main
+# multiplies the argument by 1,000,000), so 0 - a zero floor, the Si2183
+# firmware picks - was the only way under 1 MS/s. patch_vuplus_si2166_blindscan.py
+# changes that exactly like the octagon-blindscan patch: below 100 is still
+# MS/s, 100 and above is kS/s, so "250" means 250 kS/s and the stock command
+# line keeps working. The patched code carries the marker "PANTspsk"; finding
+# it is the capability, so a stock binary falls back to start-rate 0 only.
+VUPLUS_SI2166_BIN = "/usr/bin/vuplus_si2166_blindscan"
+_VUPLUS_KSPS_MARK = b"PANTspsk"
+_vuplus_capable = None
+_vuplus_ksps = None
+
+
+def vuplusLowSrCapable():
+	"""Vu+ Si2166 present: start symbol rate 0 works even on the stock binary."""
+	global _vuplus_capable
+	if _vuplus_capable is None:
+		try:
+			_vuplus_capable = os.path.exists("/proc/stb/info/vumodel") and os.path.exists(VUPLUS_SI2166_BIN)
+		except Exception:
+			_vuplus_capable = False
+		print("[Blindscan][bsdriver] vuplus Si2166 low symbol rate (start-rate 0): %s" % _vuplus_capable)
+	return _vuplus_capable
+
+
+def vuplusKspsCapable():
+	"""Patched vuplus_si2166_blindscan: accepts an explicit kS/s floor."""
+	global _vuplus_ksps
+	if _vuplus_ksps is None:
+		_vuplus_ksps = False
+		if vuplusLowSrCapable():
+			try:
+				with open(VUPLUS_SI2166_BIN, "rb") as f:
+					_vuplus_ksps = _VUPLUS_KSPS_MARK in f.read()
+			except Exception:
+				_vuplus_ksps = False
+		print("[Blindscan][bsdriver] vuplus_si2166_blindscan kS/s symbol rate patch: %s" % _vuplus_ksps)
+	return _vuplus_ksps
+
+
+def lowSrFloorConfigurable():
+	# Hardware that can be told an explicit kS/s floor: an AVL driver parameter,
+	# gbbs v4, the kS/s-patched octagon-blindscan, or the kS/s-patched
+	# vuplus_si2166_blindscan. A stock Vu+ binary cannot, so its floor menu
+	# entry stays hidden and 0 hands the floor to the firmware.
+	return paramPath(CAPABILITY_PARAM) is not None or gbbsLowSrCapable() or octagonLowSrCapable() or vuplusKspsCapable()
+
+
 def supportsLowSymbolRate():
-	return paramPath(CAPABILITY_PARAM) is not None or gbbsLowSrCapable() or octagonLowSrCapable()
+	return lowSrFloorConfigurable() or vuplusLowSrCapable()
 
 
 def hasLowSrLockTimeout():

@@ -9,7 +9,7 @@ from time import time, strftime
 import os
 from . import bsconfig
 from .bsconfig import GBBS_BIN
-from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings, octagonLowSrCapable
+from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings, octagonLowSrCapable, lowSrFloorConfigurable
 from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
 from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
@@ -499,7 +499,10 @@ class BlindscanEngineMixin(object):
 		# two values a user experiments with while chasing a particular carrier,
 		# and a setting that only takes effect after a reboot gets blamed for not
 		# working. No-op on hardware without the parameters.
-		if supportsLowSymbolRate() and config.blindscan.start_symbol.value == 0:
+		# Only hardware with a real floor knob (AVL param / gbbs / octagon) is
+		# written here; the Vu+ vendor binary has none (start-rate 0 passes a 0
+		# floor on its command line and the Si2183 firmware picks the floor).
+		if lowSrFloorConfigurable() and config.blindscan.start_symbol.value == 0:
 			applied = applyLowSymbolRateSettings(config.blindscan.min_symrate_ksps.value, config.blindscan.low_sr_lock_seconds.value)
 			print("[Blindscan][engine] low symbol rate mode: %s" % (", ".join(applied) if applied else "no driver parameters written"))
 

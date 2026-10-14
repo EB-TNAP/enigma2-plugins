@@ -11,7 +11,7 @@ from time import time
 import os
 from . import bsconfig
 from .bsconfig import (BOX_MODEL, BOX_NAME, XML_BLINDSCAN_DIR, _unsupportedNims, Lastrotorposition)
-from .bsdriver import supportsLowSymbolRate, hasLowSrLockTimeout
+from .bsdriver import supportsLowSymbolRate, hasLowSrLockTimeout, lowSrFloorConfigurable
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebug
 
@@ -367,7 +367,10 @@ class BlindscanUIMixin(object):
 	# handler that changed the value has returned, on the enigma2 main thread.
 
 	def lowSrEntriesWanted(self):
-		return supportsLowSymbolRate() and config.blindscan.start_symbol.value == 0
+		# The floor + timeout entries only mean something on hardware that can be
+		# told an explicit kS/s floor. The Vu+ vendor binary cannot (start-rate 0
+		# only), so it offers the 0 option without these inert controls.
+		return lowSrFloorConfigurable() and config.blindscan.start_symbol.value == 0
 
 	def startSymbolChanged(self, configElement=None):
 		if getattr(self, "_lowSrShown", None) is None:

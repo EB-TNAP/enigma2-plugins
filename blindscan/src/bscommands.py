@@ -1,5 +1,6 @@
 from __future__ import print_function
 from .bsconfig import (BOX_MODEL, BOX_NAME, _blindscans2Nims, getAdapterFrontend, isGbbsNim, GBBS_BIN)
+from .bsdriver import vuplusKspsCapable
 import os
 from .bsdriver import supportsLowSymbolRate, octagonLowSrCapable
 
@@ -67,8 +68,16 @@ def build_scan_command(tunername, bin_name,
     elif BOX_MODEL == "vuplus":
         if BOX_NAME in ("uno", "duo2", "solo2", "solose", "ultimo", "solo4k", "ultimo4k", "zero4k"):
             tools = "/usr/bin/%s" % bin_name
+            # vuplus_si2166_blindscan with the TNAP kS/s patch: below 100 = MS/s,
+            # 100 and above = kS/s (patch_vuplus_si2166_blindscan.py). Start symbol
+            # rate 0 then sends the low symbol rate floor in kS/s (100-1000).
+            # Without the patch, 0 goes through as-is: a zero floor, the Si2183
+            # firmware decides how low to look.
+            sr_min = start_symbol
+            if start_symbol == 0 and min_symrate_ksps and bin_name == "vuplus_si2166_blindscan" and vuplusKspsCapable():
+                sr_min = max(100, int(min_symrate_ksps))
             if os.path.exists(tools):
-                cmd = "%s %d %d %d %d %d %d %d %d" % (bin_name, temp_start_int_freq, temp_end_int_freq, start_symbol, stop_symbol, tab_pol[pol], tab_hilow[band], feid, nim_socket)
+                cmd = "%s %d %d %d %d %d %d %d %d" % (bin_name, temp_start_int_freq, temp_end_int_freq, sr_min, stop_symbol, tab_pol[pol], tab_hilow[band], feid, nim_socket)
             else:
                 raise _ToolNotFound(tools)
         else:

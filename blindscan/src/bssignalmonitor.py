@@ -115,6 +115,35 @@ class _DtvProperties(ctypes.Structure):
 FE_GET_PROPERTY = _IOR('o', 83, _DtvProperties)
 
 
+# --- Hands-off while a vendor binary owns the demod --------------------------
+# The Vu+ blindscan binaries (vuplus_si2166_blindscan & co.) bypass the DVB
+# driver and talk to the demod over /dev/bcm_ni2c, using the Si2183 command /
+# response protocol. While they run they write 1 to this file, and the Vu+
+# driver then answers FE_READ_STATUS / SIGNAL_STRENGTH / SNR / BER without
+# touching the chip. FE_GET_PROPERTY is NOT covered: dvb-core calls the
+# driver's get_frontend() first, and brcm_fe_get_frontend() issues five
+# NEXUS_Frontend_GetSatelliteStatus() calls (= Si2183 status commands) with
+# no check of the flag. Interleaved with the binary's seek commands that
+# corrupts the seek and the scan finds nothing - which is exactly what the
+# v5 fallback below triggered, because the gated v3 reads return signal 0.
+# So: while the flag is set, do not issue any ioctl at all.
+_HANDS_OFF_FLAG = "/proc/stb/frontend/read_status_disable"
+
+
+def frontend_hands_off():
+	"""True while a blindscan binary has told the driver to keep off the demod."""
+	try:
+		with open(_HANDS_OFF_FLAG, "r") as f:
+			return int((f.read().strip() or "0").split()[0]) != 0
+	except Exception:
+		return False
+
+
+# Vu+ Broadcom driver: fills no DTV_STAT_* properties, and every
+# FE_GET_PROPERTY costs five demod status reads (see above). Never probe v5.
+_V5_PROBE_ALLOWED = BOX_MODEL != "vuplus"
+
+
 class _RawFrontendReader(object):
 	"""
 	Minimal read-only poller for a single /dev/dvb/adapterX/frontendY node.
@@ -233,7 +262,12 @@ class _RawFrontendReader(object):
 		               in which case snr goes through per-box calibration
 		signal/snr are read the moment RF is present on the LNB feed, even
 		with no demod lock, which is what makes dish-movement visible.
+		  paused    -- True while a blindscan binary owns the demod; no
+		               ioctl was issued and all values are None
 		"""
+		if frontend_hands_off():
+			return {"available": False, "paused": True, "locked": False,
+				"signal": None, "snr": None, "snr_db": None}
 		status = self._ioctl(FE_READ_STATUS, fe_status_t)
 		signal = None
 		snr = None
@@ -241,7 +275,7 @@ class _RawFrontendReader(object):
 		if not self._prefer_api5:
 			signal = self._ioctl(FE_READ_SIGNAL_STRENGTH, ctypes.c_uint16)
 			snr = self._ioctl(FE_READ_SNR, ctypes.c_uint16)
-		if self._prefer_api5 or not signal:
+		if _V5_PROBE_ALLOWED and (self._prefer_api5 or not signal):
 			# legacy path dead (Edision) or reporting zero - probe v5.
 			# A genuine 0-signal on a legacy-only blob costs one extra
 			# ioctl per tick that returns an error; harmless.
@@ -509,6 +543,8 @@ def format_reading_text(slot, reading):
 	Showing only the selected tuner removes that ambiguity.
 	"""
 	letter = _TUNER_LETTERS[slot] if slot < len(_TUNER_LETTERS) else str(slot)
+	if reading is not None and reading.get("paused"):
+		return "Tuner %s  --  scanning (tuner in use by blindscan)" % letter
 	if reading is None or not reading["available"]:
 		return "Tuner %s  --  device not available" % letter
 	pct, locked, snr_db, raw_lock = reading_display_values(slot, reading)
