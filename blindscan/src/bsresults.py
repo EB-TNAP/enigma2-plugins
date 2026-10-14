@@ -6,6 +6,7 @@ from Components.config import config
 from Components.NimManager import nimmanager
 from time import strftime
 from . import bsconfig
+from .bschips import tunerChipsXml
 
 
 class BlindscanResultsMixin:
@@ -244,6 +245,7 @@ class BlindscanResultsMixin:
 		xml.append('	build %s, with the blindscan plugin \n\n' % (about.getImageTypeString()))
 		xml.append('	Search parameters:\n')
 		xml.append('		%s\n' % (tuner))
+		xml.extend(tunerChipsXml(self.feid))
 		xml.append('		Satellite: %s\n' % (self.sat_name))
 		xml.append('		Start frequency: %dMHz\n' % (self.start_freq))
 		xml.append('		Stop frequency: %dMHz\n' % (self.end_freq))

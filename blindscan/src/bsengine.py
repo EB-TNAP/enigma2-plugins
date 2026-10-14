@@ -10,6 +10,7 @@ import os
 from . import bsconfig
 from .bsconfig import GBBS_BIN
 from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings, octagonLowSrCapable, lowSrFloorConfigurable
+from .bschips import tunerChipsLine
 from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
 from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
@@ -226,8 +227,9 @@ class BlindscanEngineMixin(object):
 		self.start_time = time()
 
 		tuner = nimmanager.nim_slots[int(self.scan_nims.value)].friendly_full_description
+		chips = tunerChipsLine(self.scan_nims.value)
 		init_progress = _("Preparing blind scan...")
-		init_action = _("Looking for available transponders.\n \n" + tuner + "\n \n")
+		init_action = _("Looking for available transponders.\n \n" + tuner + "\n" + (chips or " ") + "\n")
 		self.progress_base = init_progress
 		# tuner_slot pins the panel's live signal monitor/graph to the tuner
 		# actually being blindscanned (same source of truth as self.feid,
@@ -576,7 +578,8 @@ class BlindscanEngineMixin(object):
 			self.start_freq = self.blindscan_start_frequency # Start Freq. key for ServiceScan
 			self.end_freq = self.blindscan_stop_frequency # Stop freq. key for ServiceScan
 		tuner = nimmanager.nim_slots[self.feid].friendly_full_description
-		tmpmes2 = _("Looking for available transponders.\n \n" + tuner + "\n \n")
+		chips = tunerChipsLine(self.feid)
+		tmpmes2 = _("Looking for available transponders.\n \n" + tuner + "\n" + (chips or " ") + "\n")
 		self.progress_base = tmpmes
 		if self.panel:
 			self.panel["post_action"].setText(tmpmes2)

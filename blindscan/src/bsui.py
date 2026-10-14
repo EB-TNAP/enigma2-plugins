@@ -12,6 +12,7 @@ import os
 from . import bsconfig
 from .bsconfig import (BOX_MODEL, BOX_NAME, XML_BLINDSCAN_DIR, _unsupportedNims, Lastrotorposition)
 from .bsdriver import supportsLowSymbolRate, hasLowSrLockTimeout, lowSrFloorConfigurable
+from .bschips import tunerChipsHelp
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebug
 
@@ -219,7 +220,7 @@ class BlindscanUIMixin(object):
 			if BOX_MODEL.startswith('vu') and "AVL6222" in nimname:
 				warning_text = _("\nSecond slot dual tuner may not be supported blind scan.")
 
-		self.tunerEntry = getConfigListEntry(_("Tuner"), self.scan_nims, (_('Select a tuner that is configured for the satellite you wish to search') + warning_text))
+		self.tunerEntry = getConfigListEntry(_("Tuner"), self.scan_nims, (_('Select a tuner that is configured for the satellite you wish to search') + tunerChipsHelp(index_to_scan) + warning_text))
 		self.list.append(self.tunerEntry)
 		config.blindscan.motor_start = ConfigYesNo(default=False)
 		config.blindscan.motor_start.value = False
