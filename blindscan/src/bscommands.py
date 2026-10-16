@@ -122,7 +122,7 @@ def build_scan_command(tunername, bin_name,
             return (cmd, "", False)  # adjust_freq must be set to False
         else:
             raise _ToolNotFound(tools)
-    elif BOX_NAME.startswith("sf8008"):
+    elif BOX_NAME.startswith("sf8008") or BOX_NAME == "sf4008":
         # Si2166D and AVL62X1 (Supreme) both go through octagon-blindscan and
         # hi-dvb.ko. Symbol rate arguments: below 100 = MS/s, the stock meaning;
         # 100 and above = kS/s, understood only by the patched tool
