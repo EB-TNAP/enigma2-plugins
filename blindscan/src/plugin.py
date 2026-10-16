@@ -270,7 +270,7 @@ class Blindscan(BlindscanUIMixin, BlindscanEngineMixin, BlindscanVerifyMixin, Bl
 			reading = self.dishMonitor.read(slot)
 			self["dishmonitor"].setText(format_reading_text(slot, reading))
 			pct, locked, snr_db, _raw_lock = reading_display_values(slot, reading)
-			self.signalGraph.add_sample(pct, locked, snr_db)
+			self.signalGraph.add_sample(pct, locked, snr_db, paused=bool(reading and reading.get("paused")))
 			# snapshot every tick so other screens (progress panel, results)
 			# can pick the trace up regardless of open/close ordering
 			save_sweep_history(slot, self.signalGraph)

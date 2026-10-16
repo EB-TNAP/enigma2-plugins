@@ -139,6 +139,41 @@ def frontend_hands_off():
 		return False
 
 
+# --- Hands-off while a driver-internal seek owns the demod (SF4008) ---------
+# The SF4008 Si21662 blindscan runs as a firmware seek inside linuxtv.ko. The
+# driver answers FE_READ_SIGNAL_STRENGTH only from a value cached by its tune
+# loop, and that loop is switched off in blindscan mode, so during a scan the
+# "signal" reading is a frozen number (usually 0) with nothing behind it. The
+# engine registers the scanned slot here and the monitor shows the seek
+# position it gets from octagon-blindscan's PROGRESS lines instead.
+_SCAN_STATUS = {}  # slot number -> (status text, time of last update)
+_SCAN_STATUS_MAX_AGE = 15.0  # seconds; the tool reports at least once a second
+
+
+def set_scan_status(slot, text):
+	if slot is not None:
+		_SCAN_STATUS[slot] = (text, time.time())
+
+
+def get_scan_status(slot):
+	"""Status text while a seek owns `slot`, else None. An entry that stopped
+	being refreshed (engine died mid-scan) expires instead of sticking."""
+	entry = _SCAN_STATUS.get(slot)
+	if entry is None:
+		return None
+	if time.time() - entry[1] > _SCAN_STATUS_MAX_AGE:
+		_SCAN_STATUS.pop(slot, None)
+		return None
+	return entry[0]
+
+
+def clear_scan_status(slot=None):
+	if slot is None:
+		_SCAN_STATUS.clear()
+	else:
+		_SCAN_STATUS.pop(slot, None)
+
+
 # Vu+ Broadcom driver: fills no DTV_STAT_* properties, and every
 # FE_GET_PROPERTY costs five demod status reads (see above). Never probe v5.
 _V5_PROBE_ALLOWED = BOX_MODEL != "vuplus"
@@ -350,7 +385,13 @@ class DishSignalMonitor(object):
 		reader = self._readers.get(slot_number)
 		if reader is None:
 			return None
-		reading = reader.read()
+		status = get_scan_status(slot_number)
+		if status is not None:
+			# no ioctl at all: the firmware seek owns the demod
+			reading = {"available": False, "paused": True, "status": status, "locked": False,
+				"signal": None, "snr": None, "snr_db": None}
+		else:
+			reading = reader.read()
 		hist = self._history.get(slot_number)
 		if hist is not None:
 			hist.append(reading["signal"] if reading["available"] else None)
@@ -468,7 +509,7 @@ def format_dish_monitor_text(monitor, history_width=0):
 		letter = _TUNER_LETTERS[slot] if slot < len(_TUNER_LETTERS) else str(slot)
 		reading = monitor.read(slot)  # also records this sample into history
 		if reading is not None and reading.get("paused"):
-			line = "Tuner %s  --  scanning (tuner in use by blindscan)" % letter
+			line = "Tuner %s  --  %s" % (letter, reading.get("status") or "scanning (tuner in use by blindscan)")
 			if history_width:
 				line += "  |%s|" % (" " * history_width)
 			lines.append(line)
@@ -550,7 +591,7 @@ def format_reading_text(slot, reading):
 	"""
 	letter = _TUNER_LETTERS[slot] if slot < len(_TUNER_LETTERS) else str(slot)
 	if reading is not None and reading.get("paused"):
-		return "Tuner %s  --  scanning (tuner in use by blindscan)" % letter
+		return "Tuner %s  --  %s" % (letter, reading.get("status") or "scanning (tuner in use by blindscan)")
 	if reading is None or not reading["available"]:
 		return "Tuner %s  --  device not available" % letter
 	pct, locked, snr_db, raw_lock = reading_display_values(slot, reading)
@@ -590,7 +631,9 @@ GRAPH_COL_CURSOR = 0x00f0f0f0
 GRAPH_COL_LOCKED = 0x0056c856
 GRAPH_COL_UNLOCKED = 0x00ffc000
 GRAPH_COL_DEAD = 0x00ff4a3c
+GRAPH_COL_PAUSED = 0x00707070
 GRAPH_COL_SNR = 0x0000c8ff
+GRAPH_PAUSED = -1.0  # sample value: tuner owned by a blindscan seek, no reading
 GRAPH_SNR_FULL_SCALE_DB = 20.0
 
 
@@ -649,6 +692,9 @@ class SweepSignalGraph(object):
 		if pct is None:  # device unreadable at that tick
 			self.canvas.fill(x, self.height - 2, cw, 2, GRAPH_COL_DEAD)
 			return
+		if pct < 0:  # GRAPH_PAUSED: blindscan seek owns the tuner
+			self.canvas.fill(x, self.height - 2, cw, 2, GRAPH_COL_PAUSED)
+			return
 		p = max(0.0, min(100.0, pct))
 		bar_h = max(1, int(self.height * p / 100.0))
 		color = GRAPH_COL_LOCKED if locked else GRAPH_COL_UNLOCKED
@@ -694,12 +740,15 @@ class SweepSignalGraph(object):
 		self._draw_sweep_head()
 		self._flush()
 
-	def add_sample(self, signal_pct, locked, snr_db=None, available=True):
+	def add_sample(self, signal_pct, locked, snr_db=None, available=True, paused=False):
 		"""Plot one poll tick. signal_pct 0-100, or None (also when
-		available=False) for a dead/unreadable device."""
+		available=False) for a dead/unreadable device. paused=True draws the
+		grey 'tuner busy with a blindscan seek' baseline instead."""
 		if self.canvas is None:
 			return
-		if not available:
+		if paused:
+			signal_pct, locked, snr_db = GRAPH_PAUSED, False, None
+		elif not available:
 			signal_pct = None
 		self.samples[self.cursor] = (signal_pct, locked, snr_db)
 		self._draw_column(self.cursor)

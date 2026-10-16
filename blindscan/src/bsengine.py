@@ -1,6 +1,6 @@
 from __future__ import print_function
 from . import _
-from enigma import eConsoleAppContainer, eDVBFrontendParametersSatellite, eDVBResourceManager, eDVBSatelliteEquipmentControl
+from enigma import eConsoleAppContainer, eDVBFrontendParametersSatellite, eDVBResourceManager, eDVBSatelliteEquipmentControl, eTimer
 from Components.config import config
 from Components.NimManager import nimmanager
 from Components.TuneTest import Tuner
@@ -17,6 +17,7 @@ from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebugException
 from .bsseek import useDriverSeek
+from .bssignalmonitor import set_scan_status, clear_scan_status
 from . import bsdropped
 
 # Blindscan tool whose driver logs carriers it drops at the confirm stage
@@ -28,6 +29,15 @@ DROPPED_REPORT_TOOL = "octagon-blindscan"
 # segment; shown live on the scan panel as the current scan step.
 import re as _re
 _STEP_RE = _re.compile(r"Scanning (\d+) MHz to (\d+) MHz\.\s+Found (\d+) carriers")
+
+# SF4008: the firmware seek runs on the same Si2166 that enigma2 drives. The
+# activation tune queues voltage / 22 kHz / DiSEqC commands and a lock attempt
+# (up to 5 s with the patched linuxtv.ko) that enigma2 executes AFTER
+# prepareScanData() returns. Any demod command that lands on the chip after
+# SCAN_CTRL START stops the firmware scan cold (seek never leaves the start
+# frequency, Seek_Next times out after 120 s, nothing found - seen 2026-10-16).
+# So the tool starts only once enigma2 is done with the tuner.
+OCTAGON_LAUNCH_DELAY_MS = 6000
 
 
 class BlindscanEngineMixin(object):
@@ -406,9 +416,14 @@ class BlindscanEngineMixin(object):
 		tuning_frequency = self.getActivationFrequency(high_band=bool(tab_hilow[band]))
 
 		print("[Blindscan][prepareScanData] activation tune: freq=%d pol=%s orb=%s frontend=%r rotor_moving=%s" % (tuning_frequency, tab_pol[pol], str(orb[0]), self.frontend, eDVBSatelliteEquipmentControl.getInstance().isRotorMoving()))
+		# SF4008: a symbol rate 0 tune leaves the Si2166 with a zero DVB-S symbol
+		# rate property, and the firmware seek started afterwards never runs
+		# (stuck at the start frequency until its 120 s timeout; command-line
+		# scans after a normal channel tune work). Give it a valid rate.
+		activation_sr = 27500 if BOX_NAME == "sf4008" else 0
 		self.tuner.tune(
 			(tuning_frequency,
-			0, # symbolrate
+			activation_sr, # symbolrate
 			tab_pol[pol],
 			eDVBFrontendParametersSatellite.FEC_Auto,
 			eDVBFrontendParametersSatellite.Inversion_Off,
@@ -431,6 +446,10 @@ class BlindscanEngineMixin(object):
 		# socket never gets an i2c entry and the scan would stop right here).
 		self.gbbs_scan = isGbbsNim(tunername)
 		self.gbbs_partial = ""
+		# SF4008: octagon-blindscan v2 streams each carrier and PROGRESS lines
+		# while the firmware seek runs (patched linuxtv.ko), so parse output live
+		# like gbbs instead of only when the tool exits.
+		self.octagon_live = BOX_NAME == "sf4008"
 		if tunername not in _blindscans2Nims and not self.gbbs_scan and self.getNimSocket(self.feid) < 0:
 			print("[Blindscan][prepareScanData] can't find i2c number!!")
 			return
@@ -551,7 +570,14 @@ class BlindscanEngineMixin(object):
 		# written at the moment the tool is launched (here, or asyncBlindScan).
 		self.prepareDroppedPass(orb, pol, band, self.cmd or cmd)
 
-		if not self.cmd:
+		if not self.cmd and self.octagon_live:
+			self.octagon_cmd = cmd
+			if getattr(self, "octagonTimer", None) is None:
+				self.octagonTimer = eTimer()
+				self.octagonTimer.callback.append(self.octagonLaunch)
+			self.octagonTimer.start(OCTAGON_LAUNCH_DELAY_MS, True)
+			set_scan_status(self.feid, _("waiting for the tuner to settle"))
+		elif not self.cmd:
 			self.markDroppedPass()
 			self.blindscan_container = eConsoleAppContainer()
 			self.blindscan_container.appClosed.append(self.blindscanContainerClose)
@@ -586,7 +612,19 @@ class BlindscanEngineMixin(object):
 			self.updateElapsed()  # renders progress line + live stopwatch
 		self.blindscan_session = self.panel
 
+	def octagonLaunch(self):
+		if self.scan_aborted or not getattr(self, "octagon_cmd", ""):
+			return
+		print("[Blindscan][octagonLaunch] %s" % self.octagon_cmd)
+		self.markDroppedPass()
+		self.blindscan_container = eConsoleAppContainer()
+		self.blindscan_container.appClosed.append(self.blindscanContainerClose)
+		self.blindscan_container.dataAvail.append(self.blindscanContainerAvail)
+		self.blindscan_container.execute(self.octagon_cmd)
+		set_scan_status(self.feid, _("blindscan seek starting"))
+
 	def blindscanContainerClose(self, retval):
+		clear_scan_status(getattr(self, "feid", None))
 		if self.scan_aborted:
 			return
 		lines = self.full_data.split('\n')
@@ -631,7 +669,7 @@ class BlindscanEngineMixin(object):
 		data_str = data_str.decode()
 		print("[Blindscan][blindscanContainerAvail]", data_str)
 		self.full_data = self.full_data + data_str
-		if getattr(self, "gbbs_scan", False):
+		if getattr(self, "gbbs_scan", False) or getattr(self, "octagon_live", False):
 			self.gbbsLiveUpdate(data_str)
 
 	def _parseResultLine(self, data):
@@ -751,6 +789,9 @@ class BlindscanEngineMixin(object):
 		self.gbbs_partial = lines.pop()  # keep an unterminated line for the next chunk
 		added = False
 		for line in lines:
+			if line.startswith("PROGRESS "):
+				self.octagonProgress(line.split())
+				continue
 			parm = self._parseResultLine(line.split())
 			if parm is not None:
 				self.gbbs_pending.append(parm)
@@ -760,6 +801,22 @@ class BlindscanEngineMixin(object):
 				self.panel["found"].setText(self._formatFoundList(self.gbbs_pending))
 			except Exception as e:
 				print("[Blindscan][gbbsLiveUpdate] %s" % str(e))
+
+	def octagonProgress(self, parts):
+		"""'PROGRESS <if_MHz> <rf_MHz> <percent> <found>' from octagon-blindscan
+		v2: shown as the scan step line on the panel and, in place of the
+		signal reading the driver cannot give during a seek, on the monitor."""
+		try:
+			if_mhz, pct, found = int(parts[1]), int(parts[3]), int(parts[4])
+		except (IndexError, ValueError):
+			return
+		lof, inverted = getattr(self, "step_lof", (None, False))
+		if lof is None:
+			freq = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else if_mhz
+		else:
+			freq = lof - if_mhz if inverted else lof + if_mhz
+		self.step_line = _("Seek position: %d MHz   %d%%   (found %d)") % (freq, pct, found)
+		set_scan_status(getattr(self, "feid", None), _("seek at %d MHz  %d%%  found %d") % (freq, pct, found))
 
 	def logGbbsTransponder(self, parm, data):
 		# Captured at parse time, i.e. before the known/duplicate/adjacent filters,
@@ -1143,6 +1200,9 @@ class BlindscanEngineMixin(object):
 			self.scan_aborted = True
 			self.stepTimer.stop()
 			self.stopStepMonitor()
+			clear_scan_status(getattr(self, "feid", None))
+			if getattr(self, "octagonTimer", None) is not None:
+				self.octagonTimer.stop()
 			try:
 				if self.blindscan_container is not None:
 					self.blindscan_container.sendCtrlC()
