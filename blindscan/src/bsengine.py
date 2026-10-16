@@ -648,7 +648,8 @@ class BlindscanEngineMixin(object):
 		qam = {"QPSK": parm.Modulation_QPSK,
 			"8PSK": parm.Modulation_8PSK,
 			"16APSK": parm.Modulation_16APSK,
-			"32APSK": parm.Modulation_32APSK}
+			"32APSK": parm.Modulation_32APSK,
+			"AUTO": parm.Modulation_Auto}  # SF4008 octagon-blindscan: the kernel thread drops the constellation
 		inv = {"INVERSION_OFF": parm.Inversion_Off,
 			"INVERSION_ON": parm.Inversion_On,
 			"INVERSION_AUTO": parm.Inversion_Unknown}
