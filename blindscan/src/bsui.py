@@ -1,6 +1,6 @@
 from __future__ import print_function
 from . import _
-from enigma import eComponentScan, eDVBFrontendParametersSatellite, eDVBSatelliteEquipmentControl
+from enigma import eComponentScan, eDVBFrontendParametersSatellite, eDVBSatelliteEquipmentControl, eTimer
 from Components.config import config, ConfigInteger, getConfigListEntry, ConfigNothing, ConfigSelection, ConfigYesNo
 from Components.ConfigList import ConfigListScreen
 from Components.NimManager import getConfigSatlist, nimmanager
@@ -430,17 +430,24 @@ class BlindscanUIMixin(object):
 		config.blindscan.save()
 
 
+	# newConfig() used to run on a threading.Timer. That put createSetup(),
+	# the dish-move tune and getSignalLock() on a second Python thread: GUI and
+	# eDVB calls from outside the main loop, plus one more thread per key press.
+	# The 50 ms deferral (let ConfigListScreen finish with the key first) is
+	# kept, on the enigma2 main thread.
+	def scheduleNewConfig(self):
+		if getattr(self, "newConfigTimer", None) is None:
+			self.newConfigTimer = eTimer()
+			self.newConfigTimer.callback.append(self.newConfig)
+		self.newConfigTimer.start(50, True)
+
 	def keyLeft(self):
 		ConfigListScreen.keyLeft(self)
-		from threading import Timer
-		ts = Timer(.05, self.newConfig)
-		ts.start()
+		self.scheduleNewConfig()
 
 	def keyRight(self):
 		ConfigListScreen.keyRight(self)
-		from threading import Timer
-		ts = Timer(.05, self.newConfig)
-		ts.start()
+		self.scheduleNewConfig()
 
 	def saveConfig(self):
 		for x in self["config"].list:
@@ -448,6 +455,9 @@ class BlindscanUIMixin(object):
 
 	def keyCancel(self):
 		self.signaltp4 = 0
+		self.stopSignalLock()
+		if getattr(self, "newConfigTimer", None) is not None:
+			self.newConfigTimer.stop()
 		self.saveConfig()
 		self.saveFrequencyValues()
 		if self.clockTimer:
@@ -491,11 +501,6 @@ class BlindscanUIMixin(object):
 		except:
 			print("[Blindscan][MemoryCleanup] Failed to read memory info before cleanup")
 		
-		# Collect all generations
-		gc.collect(0)
-		gc.collect(1)
-		gc.collect(2)
-		
 		# Clear any large lists
 		if hasattr(self, 'tmp_tplist'):
 			self.tmp_tplist = None
@@ -506,39 +511,21 @@ class BlindscanUIMixin(object):
 		
 		# Release frontend explicitly
 		self.releaseFrontend()
-		
-		# Try to free system memory caches
-		try:
-			os.system('sync')  # Flush filesystem buffers
-			with open('/proc/sys/vm/drop_caches', 'w') as f:
-				f.write('3')
-				print("[Blindscan][MemoryCleanup] Cache drop command executed")
-			
-			# Verify cache was cleared by checking meminfo again
-			with open('/proc/meminfo', 'r') as f:
-				meminfo_after = f.read()
-			cached_after = 0
-			for line in meminfo_after.split('\n'):
-				if line.startswith('Cached:'):
-					cached_after = int(line.split()[1])
-					break
-			
-			print("[Blindscan][MemoryCleanup] After cleanup - Cached: %d kB" % cached_after)
-			print("[Blindscan][MemoryCleanup] Freed approximately %d kB of cache" % (cached_before - cached_after))
-			
-			# Add small delay to allow OS to reclaim memory
-			from time import sleep
-			sleep(1)
-			
-			return cached_before - cached_after  # Return the amount of memory freed
-		except Exception as e:
-			print("[Blindscan][MemoryCleanup] Error clearing caches: %s" % str(e))
-			return 0
+
+		# One full collection, after the big lists above are dropped (it used to
+		# run before, plus a second one in keyGo(): two full passes over a
+		# 100 MB heap on the main thread).
+		gc.collect()
+
+		# No sync / drop_caches / sleep(1) here any more. All three ran on the
+		# main thread with the spinner up, and dropping the page cache frees
+		# nothing a scan needs: Cached is reclaimable already (MemAvailable
+		# ~186 MB in e2diag) and the kernel would evict it on demand. What it
+		# did do is throw out enigma2's own .so/.pyc pages, so the next
+		# minute of UI ran on major page faults from flash.
+		return 0
 
 	def keyGo(self):
-		# Clear memory before starting a new scan
-		import gc
-		gc.collect()
 		self.signaltp4 = 1
 		self.getSignalLock()
 		self.saveConfig()
@@ -944,47 +931,75 @@ class BlindscanUIMixin(object):
 			self.startStatusTimer()
 		return True
 
+	# getSignalLock() was "while self.signaltp4 == 0:" with no sleep. After a
+	# dish move orb_pos_now == orb_pos, so nothing broke the loop until keyGo()
+	# set signaltp4 = 1: one thread at 100% CPU per left/right key press
+	# (Thread-3 in e2diag, 2026-10-20), fighting the main thread for the GIL -
+	# the brief menu freezes after "Start Dish Motor" - and still spinning
+	# after the screen closed (keyCancel sets signaltp4 = 0, not 1). Same body,
+	# now one tick every 500 ms on the main thread, stopped by the same
+	# conditions that used to break the loop, and by keyCancel().
+	ROTOR_STATUS_TICK_MS = 500
+
 	def getSignalLock(self):
 		self.signaltp1 = 0
 		self.signaltp2 = 0
-		import time
-		while self.signaltp4 == 0:
-			idx_selected_sat = int(self.getSelectedSatIndex(self.scan_nims.value))
-			tmp_list = [self.satList[int(self.scan_nims.value)][self.scan_satselection[idx_selected_sat].index]]
-			orb = tmp_list[0][0] #2607
-			orb = 3600 - orb #993
-			orb = orb /10 # 99.3
-			orb_pos = self.getOrbPos()
-			orb_pos = 3600 - orb_pos
-			orb_pos = orb_pos /10
-			if self.orb_pos != 0 and self.orb_pos != config.misc.lastrotorposition.value:
-				config.misc.lastrotorposition.value = self.orb_pos
-				config.misc.lastrotorposition.save()
-			if self.orb_pos_now != orb_pos or self.signaltp4 == 1:
-				print("########1964-Blindscan---rotorstatus = None! (Break), self.orb_pos_now, orb_pos, self.signaltp4", self.orb_pos_now, orb_pos, self.signaltp4)
-				break
-			try:
-				if self.orb_pos_now == orb_pos:
-					# Orbital position here was never reliably accurate (it's
-					# derived from the same rotor-timing math the position
-					# verification screen exists to double-check), so this no
-					# longer tries to display it. Signal strength (S) for the
-					# tuner actually driving this move is real, always
-					# available, and is what tells you the dish is doing
-					# something - which is what this line is actually for.
-					letter = chr(65 + self.feid) if isinstance(self.feid, int) and 0 <= self.feid < 8 else str(self.feid)
-					reading = self.dishMonitor.read(self.feid) if hasattr(self, "dishMonitor") else None
-					if reading and reading.get("available"):
-						sig = reading.get("signal")
-						sig_pct = (sig / 65535.0 * 100.0) if sig is not None else 0.0
-						text = _("Tuner %s  S: %d%%") % (letter, sig_pct)
-					else:
-						text = _("Tuner %s  S: --") % letter
-					self["rotorstatus"].setText(text)
+		if getattr(self, "rotorStatusTimer", None) is None:
+			self.rotorStatusTimer = eTimer()
+			self.rotorStatusTimer.callback.append(self.rotorStatusTick)
+		self.rotorStatusTimer.stop()
+		if self.signaltp4 == 0:
+			self.rotorStatusTick()
+
+	def stopSignalLock(self):
+		if getattr(self, "rotorStatusTimer", None) is not None:
+			self.rotorStatusTimer.stop()
+
+	def rotorStatusTick(self):
+		if self.signaltp4 != 0:
+			return
+		if self._rotorStatusStep():
+			self.rotorStatusTimer.start(self.ROTOR_STATUS_TICK_MS, True)
+
+	def _rotorStatusStep(self):
+		"""One pass of the old getSignalLock() loop body. True = keep ticking."""
+		idx_selected_sat = int(self.getSelectedSatIndex(self.scan_nims.value))
+		tmp_list = [self.satList[int(self.scan_nims.value)][self.scan_satselection[idx_selected_sat].index]]
+		orb = tmp_list[0][0] #2607
+		orb = 3600 - orb #993
+		orb = orb /10 # 99.3
+		orb_pos = self.getOrbPos()
+		orb_pos = 3600 - orb_pos
+		orb_pos = orb_pos /10
+		if self.orb_pos != 0 and self.orb_pos != config.misc.lastrotorposition.value:
+			config.misc.lastrotorposition.value = self.orb_pos
+			config.misc.lastrotorposition.save()
+		if self.orb_pos_now != orb_pos or self.signaltp4 == 1:
+			print("########1964-Blindscan---rotorstatus = None! (Break), self.orb_pos_now, orb_pos, self.signaltp4", self.orb_pos_now, orb_pos, self.signaltp4)
+			return False
+		try:
+			if self.orb_pos_now == orb_pos:
+				# Orbital position here was never reliably accurate (it's
+				# derived from the same rotor-timing math the position
+				# verification screen exists to double-check), so this no
+				# longer tries to display it. Signal strength (S) for the
+				# tuner actually driving this move is real, always
+				# available, and is what tells you the dish is doing
+				# something - which is what this line is actually for.
+				letter = chr(65 + self.feid) if isinstance(self.feid, int) and 0 <= self.feid < 8 else str(self.feid)
+				reading = self.dishMonitor.read(self.feid) if hasattr(self, "dishMonitor") else None
+				if reading and reading.get("available"):
+					sig = reading.get("signal")
+					sig_pct = (sig / 65535.0 * 100.0) if sig is not None else 0.0
+					text = _("Tuner %s  S: %d%%") % (letter, sig_pct)
 				else:
-					self["rotorstatus"].setText("")
-			except:
-				pass
+					text = _("Tuner %s  S: --") % letter
+				self["rotorstatus"].setText(text)
+			else:
+				self["rotorstatus"].setText("")
+		except:
+			pass
+		return True
 
 	def OrbToStr(self, orbpos):
 		if orbpos > 1800:

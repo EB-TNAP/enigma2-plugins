@@ -37,7 +37,17 @@ _STEP_RE = _re.compile(r"Scanning (\d+) MHz to (\d+) MHz\.\s+Found (\d+) carrier
 # SCAN_CTRL START stops the firmware scan cold (seek never leaves the start
 # frequency, Seek_Next times out after 120 s, nothing found - seen 2026-10-16).
 # So the tool starts only once enigma2 is done with the tuner.
-OCTAGON_LAUNCH_DELAY_MS = 6000
+#
+# "Done" is observable: eDVBFrontend keeps tuner_state at TUNING through the
+# whole SEC sequence and lock attempt, and only leaves it on lock, on its own
+# tune timeout (startTuneTimeout 6000 in the log) or on FE_TIMEDOUT from the
+# driver. The synthetic activation carrier never locks, so in practice that is
+# the 6 s timeout - which is why a fixed 6 s worked. Polling the state launches
+# as soon as enigma2 lets go, never before, and copes with a slower SEC
+# sequence (DiSEqC repeats, rotor) that a fixed delay would cut short.
+OCTAGON_POLL_MS = 200            # tuner_state poll interval
+OCTAGON_POST_TUNE_GUARD_MS = 300 # after TUNING ends: let the last ioctl return
+OCTAGON_LAUNCH_MAX_MS = 9000     # ceiling: launch anyway (old fixed delay was 6000)
 
 
 class BlindscanEngineMixin(object):
@@ -82,8 +92,51 @@ class BlindscanEngineMixin(object):
 		print("[Blindscan][ScanNimsocket] parsed nimsocket:", _nimSocket)
 		return _nimSocket
 
+	def readNimI2cTable(self, filepath='/proc/bus/nim_sockets'):
+		"""{socket number: I2C_Device} for the DVB-S sockets in nim_sockets,
+		read without looking at the Name: line.
+
+		ScanNimsocket() only understands Vu+ style names ("Vu+ DVB-S2
+		NIM(SI2166)", "BCM4506 (internal)"). The SF4008 reports a bare
+		"Name: Si21662", splitLines[3] raises, the name comes out empty and the
+		socket is dropped, so makeNimSocket() fell back to its Vu+ default
+		{0: 2, 1: 3}. octagon-blindscan then got tuner 2 or 3 on a two-tuner
+		box and linuxtv.ko oopsed on its first ioctl (NULL tuner context in
+		dvb_si21662_blindscan_fops_kernel_ioctl), leaving the tool stuck in D
+		state and enigma2 frozen in waitpid() - seen 2026-10-20."""
+		table = {}
+		try:
+			with open(filepath) as fp:
+				sock, stype = None, ""
+				for line in fp:
+					line = line.strip()
+					if line.startswith('NIM Socket'):
+						try:
+							sock = int(line.split()[2].rstrip(':'))
+						except (IndexError, ValueError):
+							sock = None
+						stype = ""
+					elif line.startswith('Type:'):
+						stype = line.split(':', 1)[1].strip()
+					elif line.startswith('I2C_Device:') and sock is not None and stype.startswith('DVB-S'):
+						try:
+							table[sock] = int(line.split()[1])
+						except (IndexError, ValueError):
+							pass
+		except (IOError, OSError) as e:
+			print("[Blindscan][readNimI2cTable] cannot read %s: %s" % (filepath, e))
+		return table
+
 	def makeNimSocket(self, nimname=""):
 		is_exist_i2c = False
+		if BOX_NAME == "sf4008":
+			# Never fall back to the Vu+ default table here: a tuner index the
+			# driver does not have is a kernel oops and a reboot, not an error
+			# code. An empty table makes getNimSocket() return -1 and
+			# prepareScanData() refuses to start the tool.
+			self.i2c_mapping_table = self.readNimI2cTable()
+			print("[Blindscan][makeNimSocket] sf4008 i2c_mapping_table from nim_sockets:", self.i2c_mapping_table)
+			return
 		self.i2c_mapping_table = {0: 2, 1: 3, 2: 1, 3: 0}
 		if self.nimSockets is not None:
 			for XX in self.nimSockets.keys():
@@ -452,6 +505,9 @@ class BlindscanEngineMixin(object):
 		self.octagon_live = BOX_NAME == "sf4008"
 		if tunername not in _blindscans2Nims and not self.gbbs_scan and self.getNimSocket(self.feid) < 0:
 			print("[Blindscan][prepareScanData] can't find i2c number!!")
+			# Used to return silently here, leaving the scan panel stuck on
+			# "Preparing" with the tuner allocated.
+			self.abortScanWithError(_("Blindscan cannot start: no I2C bus number is known for tuner %s.\nCheck /proc/bus/nim_sockets.") % chr(65 + self.feid))
 			return
 
 		if self.is_c_band_scan:
@@ -574,9 +630,11 @@ class BlindscanEngineMixin(object):
 			self.octagon_cmd = cmd
 			if getattr(self, "octagonTimer", None) is None:
 				self.octagonTimer = eTimer()
-				self.octagonTimer.callback.append(self.octagonLaunch)
-			self.octagonTimer.start(OCTAGON_LAUNCH_DELAY_MS, True)
-			set_scan_status(self.feid, _("waiting for the tuner to settle"))
+				self.octagonTimer.callback.append(self.octagonWaitTick)
+			self.octagon_wait_start = time()
+			self.octagon_idle_since = None
+			self.octagonTimer.start(OCTAGON_POLL_MS, True)
+			set_scan_status(self.feid, _("waiting for the activation tune to finish"))
 		elif not self.cmd:
 			self.markDroppedPass()
 			self.blindscan_container = eConsoleAppContainer()
@@ -611,6 +669,41 @@ class BlindscanEngineMixin(object):
 			self.panel["post_action"].setText(tmpmes2)
 			self.updateElapsed()  # renders progress line + live stopwatch
 		self.blindscan_session = self.panel
+
+	def activationTuneState(self):
+		"""eDVBFrontend tuner_state of the scan tuner ("TUNING", "LOCKED",
+		"FAILED", "LOSTLOCK", "IDLE"), or None if it cannot be read."""
+		fe = getattr(self, "frontend", None)
+		if fe is None:
+			return None
+		try:
+			status = {}
+			fe.getFrontendStatus(status)
+			return status.get("tuner_state")
+		except Exception as e:
+			print("[Blindscan][activationTuneState] %s" % e)
+			return None
+
+	def octagonWaitTick(self):
+		"""Single-shot poll: launch octagon-blindscan once enigma2's activation
+		tune has finished and the rotor is not moving, or at the ceiling."""
+		if self.scan_aborted or not getattr(self, "octagon_cmd", ""):
+			return
+		now = time()
+		waited_ms = int((now - self.octagon_wait_start) * 1000)
+		state = self.activationTuneState()
+		busy = state in (None, "TUNING") or eDVBSatelliteEquipmentControl.getInstance().isRotorMoving()
+		if busy:
+			self.octagon_idle_since = None
+		elif self.octagon_idle_since is None:
+			self.octagon_idle_since = now
+		idle_ms = 0 if self.octagon_idle_since is None else int((now - self.octagon_idle_since) * 1000)
+		if idle_ms >= OCTAGON_POST_TUNE_GUARD_MS or waited_ms >= OCTAGON_LAUNCH_MAX_MS:
+			print("[Blindscan][octagonWait] launching after %d ms (tuner_state=%s%s)" % (waited_ms, state,
+				", ceiling reached" if waited_ms >= OCTAGON_LAUNCH_MAX_MS and idle_ms < OCTAGON_POST_TUNE_GUARD_MS else ""))
+			self.octagonLaunch()
+			return
+		self.octagonTimer.start(OCTAGON_POLL_MS, True)
 
 	def octagonLaunch(self):
 		if self.scan_aborted or not getattr(self, "octagon_cmd", ""):
@@ -1203,6 +1296,8 @@ class BlindscanEngineMixin(object):
 			clear_scan_status(getattr(self, "feid", None))
 			if getattr(self, "octagonTimer", None) is not None:
 				self.octagonTimer.stop()
+			error_text = getattr(self, "scan_error_text", None)
+			self.scan_error_text = None
 			try:
 				if self.blindscan_container is not None:
 					self.blindscan_container.sendCtrlC()
@@ -1214,11 +1309,24 @@ class BlindscanEngineMixin(object):
 			self.tmp_tplist = []
 			import gc
 			gc.collect()
-			self.session.openWithCallback(self.callbackNone, MessageBox, _("The blindscan run was cancelled by the user."), MessageBox.TYPE_INFO, timeout=10)
+			if error_text:
+				self.session.openWithCallback(self.callbackNone, MessageBox, error_text, MessageBox.TYPE_ERROR, timeout=30)
+			else:
+				self.session.openWithCallback(self.callbackNone, MessageBox, _("The blindscan run was cancelled by the user."), MessageBox.TYPE_INFO, timeout=10)
 			return
 		# Programmatic close from finishScan(). Data processing is already done;
 		# open modal dialogs from here, inside the enigma2 session callback context.
 		self._postScanDialogs()
+
+	def abortScanWithError(self, text):
+		"""Stop the scan before the tool runs and tell the user why. Goes through
+		the panel's cancel path (panelClosed(False)) so timers, the scan status
+		and the frontend are released in one place."""
+		self.scan_error_text = text
+		if self.panel:
+			self.panel.close(False)
+		else:
+			self.panelClosed(False)
 
 	def finishScan(self):
 		self.signaltp4 = 0
