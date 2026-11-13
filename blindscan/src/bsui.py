@@ -526,6 +526,8 @@ class BlindscanUIMixin(object):
 		return 0
 
 	def keyGo(self):
+		if not self.scan_nims.value:
+			return
 		self.signaltp4 = 1
 		self.getSignalLock()
 		self.saveConfig()
@@ -764,6 +766,10 @@ class BlindscanUIMixin(object):
 
 	def SatBandCheck(self):
 		# search for LNB type in Universal, C band, or user defined.
+		if not self.scan_nims.value:
+			# No usable DVB-S tuner (none configured, or all set to "nothing"):
+			# the Tuner entry is empty and int('') would raise ValueError.
+			return False
 		cur_orb_pos = self.getOrbPos()
 		self.is_c_band_scan = False
 		self.is_c_band_5750_scan = False
