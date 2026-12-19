@@ -247,6 +247,13 @@ config.blindscan.filter_off_adjacent_satellites = ConfigSelection(default=defaul
 	("1", _("up to 1 degree")),
 	("2", _("up to 2 degrees")),
 	("3", _("up to 3 degrees"))])
+# Si2166D inputs with a measured driver (bssilabs): the plugin's own tuner
+# worker runs the scan. "no" hands the scan to the vendor tool as before.
+config.blindscan.silabs_engine = ConfigYesNo(default=True)
+# After the scan, measure the spectrum and try the peaks no carrier was found at.
+config.blindscan.spectrum_assist = ConfigYesNo(default=False)
+# A scan from 1 MS/s without spectrum assist: search at the spectrum peaks only.
+config.blindscan.quick_feeds = ConfigYesNo(default=True)
 config.blindscan.scan_mis = ConfigYesNo(default=defaults["scan_mis"])
 config.blindscan.verify_orbital_position = ConfigYesNo(default=defaults["verify_orbital_position"])
 config.blindscan.Ku_band_start_frequency = ConfigInteger(default=defaults["Ku_band_start_frequency"], limits=(10000, 13000))

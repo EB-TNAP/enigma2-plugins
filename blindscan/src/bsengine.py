@@ -10,6 +10,7 @@ import os
 from . import bsconfig
 from .bsconfig import GBBS_BIN
 from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings, octagonLowSrCapable, lowSrFloorConfigurable
+from . import bssilabs
 from .bschips import tunerChipsLine
 from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
@@ -583,8 +584,12 @@ class BlindscanEngineMixin(object):
 			applied = applyLowSymbolRateSettings(config.blindscan.min_symrate_ksps.value, config.blindscan.low_sr_lock_seconds.value)
 			print("[Blindscan][engine] low symbol rate mode: %s" % (", ".join(applied) if applied else "no driver parameters written"))
 
+		# Si2166D with a measured driver: the plugin's own tuner worker runs
+		# the step. It needs the frontend closed, so it is launched like the
+		# SF4008 tool, once the activation tune and the dish have settled.
+		self.silabs_cmd = self.silabsCommand(tunername, orb, pol, band, tab_pol, tab_hilow, temp_start_int_freq, temp_end_int_freq)
 		try:
-			cmd, async_cmd, adjust_freq_override = build_scan_command(
+			cmd, async_cmd, adjust_freq_override = (" ".join(self.silabs_cmd), "", None) if self.silabs_cmd else build_scan_command(
 				tunername=tunername,
 				bin_name=bin_name,
 				temp_start_int_freq=temp_start_int_freq,
@@ -626,7 +631,7 @@ class BlindscanEngineMixin(object):
 		# written at the moment the tool is launched (here, or asyncBlindScan).
 		self.prepareDroppedPass(orb, pol, band, self.cmd or cmd)
 
-		if not self.cmd and self.octagon_live:
+		if not self.cmd and (self.octagon_live or self.silabs_cmd):
 			self.octagon_cmd = cmd
 			if getattr(self, "octagonTimer", None) is None:
 				self.octagonTimer = eTimer()
@@ -709,12 +714,115 @@ class BlindscanEngineMixin(object):
 		if self.scan_aborted or not getattr(self, "octagon_cmd", ""):
 			return
 		print("[Blindscan][octagonLaunch] %s" % self.octagon_cmd)
+		if self.silabs_cmd:
+			self.silabsLaunch()
+			return
 		self.markDroppedPass()
 		self.blindscan_container = eConsoleAppContainer()
 		self.blindscan_container.appClosed.append(self.blindscanContainerClose)
 		self.blindscan_container.dataAvail.append(self.blindscanContainerAvail)
 		self.blindscan_container.execute(self.octagon_cmd)
 		set_scan_status(self.feid, _("blindscan seek starting"))
+
+	# --- Si2166D tuner worker (bssilabs) --------------------------------------
+
+	def silabsCommand(self, tunername, orb, pol, band, tab_pol, tab_hilow, start_if, end_if):
+		"""Worker command for this step, or None when the vendor tool runs it."""
+		self.silabs_output = None
+		if not config.blindscan.silabs_engine.value or self.session.nav.getRecordings():
+			return None
+		try:
+			if not bssilabs.capable(tunername):
+				return None
+			route = bssilabs.find_route(nimmanager.nim_slots, self.feid, orb[0])
+		except Exception as e:
+			print("[Blindscan][silabs] no route for the tuner worker: %s" % str(e))
+			return None
+		if route is None:
+			return None
+		horizontal = tab_pol[pol] in (eDVBFrontendParametersSatellite.Polarisation_Horizontal, eDVBFrontendParametersSatellite.Polarisation_CircularLeft)
+		high_band = bool(tab_hilow[band])
+		start_symbol = self.stepStartSymbol()
+		minimum = config.blindscan.min_symrate_ksps.value if start_symbol == 0 else start_symbol * 1000
+		cmd = bssilabs.scan_command(self.feid, int(start_if) * 1000, int(end_if) * 1000, minimum,
+			config.blindscan.stop_symbol.value * 1000, route.tone(high_band), route.horizontal(horizontal),
+			route.steps(horizontal, high_band, config.sec), config.blindscan.spectrum_assist.value,
+			config.blindscan.quick_feeds.value)
+		if cmd:
+			# Results go to the engine as the vendor tools give them: tuner
+			# frequency plus the universal oscillator of the band.
+			self.silabs_output = bssilabs.Output("HORIZONTAL" if horizontal else "VERTICAL", self.universal_lo_freq[band] * 1000)
+			self.silabs_lof = self.droppedPassLof(pol, band)
+			self.silabs_position = None
+			self.silabs_status = _("blindscan seek starting")
+		return cmd
+
+	def silabsLaunch(self):
+		if not self.frontend or self.frontend.closeFrontend() != 0:
+			self.abortScanWithError(_("Blindscan cannot start: tuner %s could not be handed to the scan engine.") % chr(65 + self.feid))
+			return
+		set_scan_status(self.feid, self.silabs_status)
+		try:
+			self.blindscan_container = bssilabs.Worker(self.silabs_cmd, self.silabsData, self.silabsClosed, self.silabsTick)
+		except OSError as e:
+			self.abortScanWithError(_("Blindscan cannot start: %s") % str(e))
+
+	def silabsTick(self):
+		# Keeps the signal monitor off the demodulator while the worker has it.
+		set_scan_status(self.feid, self.silabs_status)
+
+	def silabsData(self, data):
+		had_band = self.silabs_output.band is not None
+		results, progress = self.silabs_output.feed(data)
+		band = self.silabs_output.band
+		if band and self.panel and (progress or results or not had_band) and not self.silabs_output.trace:
+			# The spectrum of the step stays up during the search, with the
+			# place the engine is working at and the carriers found so far.
+			lof, inverted = self.silabs_lof
+			position = progress[1] if progress and progress[0] not in ("capture", "verify") else getattr(self, "silabs_position", None)
+			self.silabs_position = position
+			self.panel.drawBand(band, lof * 1000, inverted, position, self.silabs_output.seen)
+		if progress:
+			phase, frequency, current, total = progress
+			lof, inverted = self.silabs_lof
+			mhz = (lof - frequency // 1000) if inverted else (lof + frequency // 1000)
+			found = len(self.silabs_output.seen)
+			# step_line is the panel's progress line, silabs_status the short
+			# text beside the signal graph.
+			if phase == "sweep":
+				percent = 100 * current // max(1, total)
+				self.step_line = _("Seek position: %d MHz   %d%%   (found %d)") % (mhz, percent, found)
+				self.silabs_status = _("seek at %d MHz  %d%%  found %d") % (mhz, percent, found)
+			elif phase == "capture":
+				self.step_line = _("Measuring spectrum window %d of %d   (found %d)") % (current, total, found)
+				self.silabs_status = _("spectrum window %d of %d") % (current, total)
+			elif phase == "verify":
+				self.step_line = _("Checking spectrum peak %d of %d   (found %d)") % (current, total, found)
+				self.silabs_status = _("spectrum peak %d of %d") % (current, total)
+			else:
+				self.step_line = _("Checking candidate %d of %d at %d MHz   (found %d)") % (current, total, mhz, found)
+				self.silabs_status = _("candidate %d of %d  found %d") % (current, total, found)
+			set_scan_status(self.feid, self.silabs_status)
+		frame = self.silabs_output.take_trace()
+		if frame and self.panel:
+			lof, inverted = self.silabs_lof
+			self.panel.drawSpectrum(frame, lof * 1000, inverted, self.silabs_output.seen)
+		if results:
+			text = "\n".join(results) + "\n"
+			print("[Blindscan][silabs] %s" % text.strip())
+			self.full_data += text
+			self.gbbsLiveUpdate(text)
+
+	def silabsClosed(self, status):
+		self.step_line = ""
+		if status and not self.scan_aborted:
+			message = self.silabs_output.message or str(status)
+			print("[Blindscan][silabs] tuner worker ended with status %d: %s" % (status, message))
+			if not self.silabs_output.seen:
+				self.blindscan_container = None
+				self.abortScanWithError(_("The tuner scan stopped: %s") % message)
+				return
+		self.blindscanContainerClose(status)
 
 	def blindscanContainerClose(self, retval):
 		clear_scan_status(getattr(self, "feid", None))

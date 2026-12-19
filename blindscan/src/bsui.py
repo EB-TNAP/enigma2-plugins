@@ -50,6 +50,7 @@ class BlindscanUIMixin(object):
 	def textHelp(self):
 		self["description"].setText(self.getCurrentDescription())
 		self.setBlueText()
+		self.setSpectrumText()
 
 	def getCurrentDescription(self):
 		return self["config"].getCurrent() and len(self["config"].getCurrent()) > 2 and self["config"].getCurrent()[2] or ""
@@ -322,6 +323,14 @@ class BlindscanUIMixin(object):
 				if hasLowSrLockTimeout():
 					self.list.append(getConfigListEntry(_("Low symbol rate lock timeout (s)"), config.blindscan.low_sr_lock_seconds, _('How long to wait for a carrier below 1 MS/s to lock. These take far longer than normal transponders - 20 seconds is common and a minute happens. Too low and the transponder is found but never scanned; too high and unlockable ghosts slow the whole scan.')))
 			self.list.append(getConfigListEntry(_("Scan stop symbolrate"), config.blindscan.stop_symbol, _('Symbol rate values are in megasymbols; enter a value between 2 and 45')))
+			if self.silabsCapable(nim.description):
+				self.silabsEngineEntry = getConfigListEntry(_("Spectrum scan engine"), config.blindscan.silabs_engine, _('"yes" scans with the TNAP tuner engine: it finds carriers from 100 kS/s upward with exact frequencies and shows the satellite spectrum (MENU key). "no" uses the manufacturer scan tool.'))
+				self.list.append(self.silabsEngineEntry)
+				if config.blindscan.silabs_engine.value:
+					self.spectrumAssistEntry = getConfigListEntry(_("Spectrum assist"), config.blindscan.spectrum_assist, _('After the scan, measure the spectrum and try every peak where no transponder was found. Finds more weak or unusual carriers; the scan takes several minutes longer.'))
+					self.list.append(self.spectrumAssistEntry)
+					if not config.blindscan.spectrum_assist.value and config.blindscan.start_symbol.value >= 1:
+						self.list.append(getConfigListEntry(_("Quick feed search"), config.blindscan.quick_feeds, _('Measure the spectrum first and search only where it shows a signal. Much faster than sweeping the whole range; meant for finding feeds. Applies to scans that start at 1 MS/s or higher.')))
 			self.list.append(getConfigListEntry(_("Clear before scan"), config.blindscan.clearallservices, _('If you select "yes" all channels on the satellite being search will be deleted before starting the current search, yes (keep feeds) means the same but hold all feed services/transponders.')))
 			self.list.append(getConfigListEntry(_("Only free scan"), config.blindscan.onlyFTA, _('If you select "yes" the scan will only save channels that are not encrypted; "no" will find encrypted and non-encrypted channels.')))
 			self.onlyUnknownTpsEntry = getConfigListEntry(_("Only scan unknown transponders"), config.blindscan.dont_scan_known_tps, _('If you select "yes" the scan will only search transponders not listed in satellites.xml'))
@@ -352,9 +361,10 @@ class BlindscanUIMixin(object):
 			# (which sends the rotor DiSEqC goto) and sets orb_pos/orb_pos_now.
 			if not self.startDishMovingIfRotorSat():
 				print("[Blindscan][newConfig] startDishMovingIfRotorSat() returned False - no dish move / no tune issued")
-		if cur and (cur == self.tunerEntry or cur == self.satelliteEntry or cur == self.onlyUnknownTpsEntry or cur == self.userDefinedLnbInversionEntry or cur == getattr(self, "startSymbolEntry", None) or config.blindscan.motor_start.value == True):
+		if cur and (cur == self.tunerEntry or cur == self.satelliteEntry or cur == self.onlyUnknownTpsEntry or cur == self.userDefinedLnbInversionEntry or cur == getattr(self, "startSymbolEntry", None) or cur == getattr(self, "silabsEngineEntry", None) or cur == getattr(self, "spectrumAssistEntry", None) or config.blindscan.motor_start.value == True):
 			self.createSetup()
 		self.setBlueText()
+		self.setSpectrumText()
 		config.blindscan.motor_start.value = False
 		self.getSignalLock()
 
@@ -395,6 +405,7 @@ class BlindscanUIMixin(object):
 						pass
 				break
 		self.setBlueText()
+		self.setSpectrumText()
 
 	def removeStartSymbolNotifier(self):
 		try:
@@ -696,6 +707,52 @@ class BlindscanUIMixin(object):
 		if config.blindscan.search_type.value == "services":
 			self.session.openWithCallback(self.startScanCallback, ServiceScan, [{"transponders": tlist, "feid": self.feid, "flags": flags, "networkid": networkid, "name": BOX_NAME, "start1": start_time1, "tuner": tuner,"freq1": self.start_freq,  "freq2": self.end_freq,  "symbol1": config.blindscan.start_symbol.value,  "symbol2": config.blindscan.stop_symbol.value, "free": config.blindscan.onlyFTA.value}])
 #self.session.openWithCallback(self.startScanCallback, ServiceScan, 
+
+	# --- Si2166D tuner worker: satellite spectrum screen (MENU key) -----------
+
+	def silabsCapable(self, tunername):
+		try:
+			from . import bssilabs
+			return bssilabs.capable(tunername)
+		except Exception as e:
+			print("[Blindscan][silabs] tuner worker not usable: %s" % str(e))
+			return False
+
+	def spectrumTarget(self):
+		"""(route, tuner slot, (orbital position, name)) of the selected tuner
+		and satellite when the spectrum screen can measure it, else None."""
+		try:
+			if not self.scan_nims.value or not self.SatBandCheck():
+				return None
+			feid = int(self.scan_nims.value)
+			if not self.silabsCapable(nimmanager.nim_slots[feid].description):
+				return None
+			from . import bssilabs
+			sat = self.satList[feid][self.scan_satselection[int(self.getSelectedSatIndex(feid))].index]
+			route = bssilabs.find_route(nimmanager.nim_slots, feid, sat[0])
+			return (route, feid, sat) if route else None
+		except Exception as e:
+			print("[Blindscan][silabs] no spectrum for this selection: %s" % str(e))
+			return None
+
+	def setSpectrumText(self):
+		self["key_menu"].setText(_("MENU: Spectrum") if self.spectrumTarget() else "")
+
+	def keySpectrum(self):
+		target = self.spectrumTarget()
+		if not target:
+			return
+		route, feid, sat = target
+		from .spectrumview import SpectrumView, band_views, first_view_order, HORIZONTAL, VERTICAL
+		views = band_views(route.lnb, route.c_band_lo)
+		if not views:
+			return
+		# Start on the polarisation and band selected for the scan.
+		horizontal = config.blindscan.polarization.value == str(eDVBFrontendParametersSatellite.Polarisation_Horizontal)
+		start = self.blindscan_Ku_band_start_frequency.value * 1000 if self.is_Ku_band_scan else 0
+		views.sort(key=lambda view: first_view_order(view, HORIZONTAL if horizontal else VERTICAL, start))
+		self.feid = feid
+		self.session.open(SpectrumView, self, views, sat[1], route, feid, sat[0])
 
 	def keyYellow(self):
 		if bsconfig.XML_FILE and os.path.exists(bsconfig.XML_FILE):

@@ -1,6 +1,6 @@
 from __future__ import print_function
 from . import _
-from enigma import eTimer
+from enigma import RT_HALIGN_CENTER, RT_HALIGN_RIGHT, eTimer, gFont
 from Components.ActionMap import ActionMap
 from Components.config import ConfigBoolean, getConfigListEntry
 from Components.ConfigList import ConfigListScreen
@@ -99,6 +99,7 @@ class BlindscanState(ConfigListScreen, Screen):
 		self["signalgraph"] = CanvasSource()
 		# width/height must match the Canvas widget size= in the skin
 		self.signalGraph = SweepSignalGraph(self["signalgraph"], 760, 254)
+		self.spectrumShown = False  # the canvas holds a spectrum window of the tuner worker
 		# resume the trace accumulated by the previous screen (config menu
 		# or progress panel) instead of wiping it - notably this is what
 		# stops the end-of-scan results screen from abruptly resetting a
@@ -202,13 +203,131 @@ class BlindscanState(ConfigListScreen, Screen):
 			# read ONCE per tick, feed both the text line and the graph
 			reading = self.dishMonitor.read(slot)
 			self["dishmonitor"].setText(format_reading_text(slot, reading))
+			paused = bool(reading and reading.get("paused"))
+			if self.spectrumShown:
+				if paused:
+					return  # the spectrum stays until the tuner worker is done
+				self.spectrumShown = False
+				self.signalGraph.redraw()
 			pct, locked, snr_db, _raw_lock = reading_display_values(slot, reading)
-			self.signalGraph.add_sample(pct, locked, snr_db, paused=bool(reading and reading.get("paused")))
+			self.signalGraph.add_sample(pct, locked, snr_db, paused=paused)
 			# snapshot every tick so the next screen (results panel, or the
 			# config menu on return) resumes this trace seamlessly
 			save_sweep_history(slot, self.signalGraph)
 		except Exception as e:
 			print("[BlindscanState][updateDishMonitor] error:", e)
+
+	def drawSpectrum(self, frame, lo, inverted, locks):
+		"""Show a spectrum window the tuner worker measured, in place of the
+		signal graph the worker has paused. frame is its TRACE line: tuner
+		kHz at both ends, levels 0-100 and the peak being checked, if any.
+		lo is the oscillator in kHz, locks the (tuner kHz, ksym/s) found."""
+		canvas = self["signalgraph"]
+		width, height = 760, 254  # the Canvas widget size in the skin
+		bg, grid, fg = 0x101c28, 0x374958, 0xe2ebf1
+		trace, locked, target = 0x55c8ed, 0x6ee5a1, 0xffeb00
+		left, right = frame["left"], frame["right"]
+		levels = frame["levels"]
+		if right <= left or len(levels) < 2:
+			return
+		self.spectrumShown = True
+		canvas.fill(0, 0, width, height, bg)
+		x0, x1 = 10, width - 11
+		top, bottom = 34, height - 58
+		span = x1 - x0 + 1
+		def rf(freq):
+			return lo - freq if inverted else lo + freq
+		def xpos(freq):
+			part = (freq - left) / float(right - left)
+			return x0 + int(round((x1 - x0) * (1 - part if inverted else part)))
+		def label(x, y, w, value, color=fg, size=18, align=0):
+			canvas.writeText(x, y, w, size + 8, color, bg, gFont("Regular", size), value, align)
+		focus = frame.get("focus")
+		label(x0, 4, span, _("Spectrum") if focus is None else _("Spectrum - peak check"), size=20)
+		label(x0, 4, span, _("Relative power"), size=16, align=RT_HALIGN_RIGHT)
+		for i in range(5):
+			y = top + (bottom - top) * i // 4
+			canvas.line(x0, y, x1, y, grid)
+		cursor = focus if focus is not None else (left + right) / 2.0
+		if left <= cursor <= right:
+			canvas.fill(xpos(cursor) - 1, top, 2, bottom - top + 1, target)
+		previous = None
+		for i, level in enumerate(reversed(levels) if inverted else levels):
+			point = (x0 + (x1 - x0) * i // (len(levels) - 1), bottom - (bottom - top) * level // 100)
+			if previous is not None:
+				canvas.line(previous[0], previous[1], point[0], point[1], trace)
+			previous = point
+		start, stop = sorted((rf(left), rf(right)))
+		label(x0, bottom + 4, span // 3, "%.3f" % (start / 1000.0))
+		label(x0 + span // 3, bottom + 4, span // 3, "MHz", size=16, align=RT_HALIGN_CENTER)
+		label(x0 + span * 2 // 3, bottom + 4, span - span * 2 // 3, "%.3f" % (stop / 1000.0), align=RT_HALIGN_RIGHT)
+		visible = [(freq, rate) for freq, rate in locks if left <= freq <= right]
+		for freq, rate in visible:
+			x = xpos(freq)
+			canvas.line(x, top - 3, x, top + 8, locked)
+		caption = _("Checking %.3f MHz") if focus is not None else _("Center %.3f MHz")
+		label(x0, bottom + 30, span // 2, caption % (rf(cursor) / 1000.0), target)
+		if visible:
+			freq, rate = min(visible, key=lambda lock: (abs(lock[0] - cursor), lock))
+			label(x0 + span // 2, bottom + 30, span - span // 2, _("Lock %.3f / %d kSym/s") % (rf(freq) / 1000.0, rate), locked, align=RT_HALIGN_RIGHT)
+		canvas.flush()
+
+	def drawBand(self, band, lo, inverted, position, locks):
+		"""Show the spectrum of the scan step with the place being searched.
+		band is the worker's VIEW line (tuner kHz of the first point, kHz per
+		point, levels in hundredths of a dB), position the tuner kHz the
+		engine is at or None, locks the (tuner kHz, ksym/s) found."""
+		canvas = self["signalgraph"]
+		width, height = 760, 254  # the Canvas widget size in the skin
+		bg, grid, fg = 0x101c28, 0x374958, 0xe2ebf1
+		trace, locked, target = 0x55c8ed, 0x6ee5a1, 0xffeb00
+		levels = band["levels"]
+		left, step = band["first"], band["step"]
+		right = left + (len(levels) - 1) * step
+		if len(levels) < 2:
+			return
+		self.spectrumShown = True
+		canvas.fill(0, 0, width, height, bg)
+		x0, x1 = 10, width - 11
+		top, bottom = 34, height - 58
+		span = x1 - x0 + 1
+		def rf(freq):
+			return lo - freq if inverted else lo + freq
+		def xpos(freq):
+			part = (freq - left) / float(right - left)
+			return x0 + int(round((x1 - x0) * (1 - part if inverted else part)))
+		def label(x, y, w, value, color=fg, size=18, align=0):
+			canvas.writeText(x, y, w, size + 8, color, bg, gFont("Regular", size), value, align)
+		ceiling = max(1000, 500 * (max(levels) // 500 + 1))
+		label(x0, 4, span, _("Spectrum"), size=20)
+		label(x0, 4, span, _("0 to %d dB relative power") % (ceiling // 100), size=16, align=RT_HALIGN_RIGHT)
+		for i in range(5):
+			y = top + (bottom - top) * i // 4
+			canvas.line(x0, y, x1, y, grid)
+		columns = min(span, len(levels))
+		previous = None
+		for i in range(columns):
+			first = i * len(levels) // columns
+			level = max(levels[first:max(first + 1, (i + 1) * len(levels) // columns)])
+			column = columns - 1 - i if inverted else i
+			point = (x0 + (x1 - x0) * column // max(1, columns - 1), bottom - (bottom - top) * min(level, ceiling) // ceiling)
+			if previous is not None:
+				canvas.line(previous[0], previous[1], point[0], point[1], trace)
+			previous = point
+		visible = [(freq, rate) for freq, rate in locks if left <= freq <= right]
+		for freq, rate in visible:
+			x = xpos(freq)
+			canvas.fill(x - 1, top - 6, 3, 10, locked)
+		if position is not None and left <= position <= right:
+			canvas.fill(xpos(position) - 1, top, 2, bottom - top + 1, target)
+		start, stop = sorted((rf(left), rf(right)))
+		label(x0, bottom + 4, span // 3, "%d" % (start // 1000))
+		label(x0 + span // 3, bottom + 4, span // 3, "MHz", size=16, align=RT_HALIGN_CENTER)
+		label(x0 + span * 2 // 3, bottom + 4, span - span * 2 // 3, "%d" % (stop // 1000), align=RT_HALIGN_RIGHT)
+		if position is not None:
+			label(x0, bottom + 30, span // 2, _("Searching at %d MHz") % (rf(position) // 1000), target)
+		label(x0 + span // 2, bottom + 30, span - span // 2, _("Found here: %d") % len(visible), locked, align=RT_HALIGN_RIGHT)
+		canvas.flush()
 
 	def stopDishMonitor(self):
 		self.dishMonitorTimer.stop()

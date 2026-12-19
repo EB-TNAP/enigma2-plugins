@@ -82,6 +82,7 @@ class Blindscan(BlindscanUIMixin, BlindscanEngineMixin, BlindscanVerifyMixin, Bl
 		<widget name="key_green"  position="300,968" size="220,56" font="Regular;30" halign="center" valign="center" foregroundColor="#00f0f0f0" transparent="1"/>
 		<widget name="key_yellow" position="560,968" size="220,56" font="Regular;30" halign="center" valign="center" foregroundColor="#00f0f0f0" transparent="1"/>
 		<widget name="key_blue"   position="820,968" size="220,56" font="Regular;30" halign="center" valign="center" foregroundColor="#00f0f0f0" transparent="1"/>
+		<widget name="key_menu"   position="1080,968" size="320,56" font="Regular;30" halign="center" valign="center" foregroundColor="#00f0f0f0" transparent="1"/>
 		<eLabel position="40,1030"  size="220,4" backgroundColor="#00ff4a3c"/>
 		<eLabel position="300,1030" size="220,4" backgroundColor="#0056c856"/>
 		<eLabel position="560,1030" size="220,4" backgroundColor="#00F9C731"/>
@@ -210,6 +211,12 @@ class Blindscan(BlindscanUIMixin, BlindscanEngineMixin, BlindscanVerifyMixin, Bl
 			"yellow": self.keyYellow,
 		}, -2)
 		self["actions3"].setEnabled(False)
+
+		self["actions4"] = ActionMap(["MenuActions"],
+		{
+			"menu": self.keySpectrum,
+		}, -2)
+		self["key_menu"] = Label("")
 
 		self["key_red"] = Label(_("Exit"))
 		self["key_yellow"] = Label("")
