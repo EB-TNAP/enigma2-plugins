@@ -396,6 +396,8 @@ def test_ustym4kpro_scans_the_octagon_way_under_its_own_name():
     assert 'elif OCTAGON_DRIVER or BOX_NAME == "sf4008":' in commands
     assert commands.index('and not OCTAGON_DRIVER') < commands.index('elif OCTAGON_DRIVER or')
     assert "not OCTAGON_DRIVER:" in (SRC / "bsengine.py").read_text()
+    # No "manufacturer or hardware" choice in front of the screen, as on the SF8008.
+    assert 'if BOX_MODEL not in ("octagon", "abcom") and not OCTAGON_DRIVER and have_Support_Blindscan' in (SRC / "plugin.py").read_text()
 
 
 def test_ustym4kpro_module_uses_the_sf8008_hardware_entry():

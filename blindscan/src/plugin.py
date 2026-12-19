@@ -18,7 +18,7 @@ from .bssignalmonitor import DishSignalMonitor, SweepSignalGraph, format_reading
 from time import time
 import os
 from . import bsconfig
-from .bsconfig import BOX_MODEL, BOX_NAME, check_tnap_image, _unsupportedNims
+from .bsconfig import BOX_MODEL, BOX_NAME, OCTAGON_DRIVER, check_tnap_image, _unsupportedNims
 from .bsresults import BlindscanResultsMixin
 from .bsengine import BlindscanEngineMixin
 from .bsui import BlindscanUIMixin
@@ -322,7 +322,8 @@ def BlindscanMain(session, close=None, **kwargs):
 
 	# AB-COM (Pulse 4K): the main screen runs the driver seek itself (bsseek), so
 	# there is no "manufacturer utility vs hardware" choice to make.
-	if BOX_MODEL not in ("octagon", "abcom") and have_Support_Blindscan or BOX_MODEL == "dreambox":
+	# A ustym4kpro with the Octagon driver has only the Octagon scan, like the SF8008.
+	if BOX_MODEL not in ("octagon", "abcom") and not OCTAGON_DRIVER and have_Support_Blindscan or BOX_MODEL == "dreambox":
 		menu = [(_("Utility from the manufacturer"), "manufacturer"), (_("Hardware type"), "hardware")]
 		def scanType(choice):
 			if choice:
