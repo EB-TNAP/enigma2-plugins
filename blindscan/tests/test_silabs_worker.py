@@ -384,3 +384,24 @@ def test_plugin_wiring():
     screen = (SRC / "spectrumview.py").read_text()
     assert "set_scan_status(self.feid" in screen and "clear_scan_status(self.feid)" in screen
     assert "def shown" not in screen  # Screen keeps a bool of that name
+
+
+def test_ustym4kpro_scans_the_octagon_way_under_its_own_name():
+    config = (SRC / "bsconfig.py").read_text()
+    assert 'OCTAGON_DRIVER = BOX_NAME.startswith("sf8008") or (BOX_NAME == "ustym4kpro" and fileExists("/usr/bin/octagon-blindscan"))' in config
+    first_branch = config[config.index('elif fileExists("/proc/stb/info/boxtype") and not fileExists("/proc/stb/info/hwmodel")'):config.index('elif fileExists("/proc/stb/info/model")')]
+    assert 'elif BOX_NAME == "ustym4kpro":\n\t\t\tBOX_MODEL = "uclan"' in first_branch
+    commands = (SRC / "bscommands.py").read_text()
+    assert 'elif BOX_NAME.startswith("ustym") and not OCTAGON_DRIVER:' in commands
+    assert 'elif OCTAGON_DRIVER or BOX_NAME == "sf4008":' in commands
+    assert commands.index('and not OCTAGON_DRIVER') < commands.index('elif OCTAGON_DRIVER or')
+    assert "not OCTAGON_DRIVER:" in (SRC / "bsengine.py").read_text()
+
+
+def test_ustym4kpro_module_uses_the_sf8008_hardware_entry():
+    octagon = entry("hi-dvb.ko")
+    assert "5e759c9bf3a4bf2db9d6b2ec6cb7433185e50ccb9c8a6973899d4beaaabbbc33" in octagon.hashes
+    engine = (SRC / "bsengine.py").read_text()
+    assert "if status == bssilabs.candidate_scan.UNAVAILABLE:" in engine
+    assert "self.prepareScanData(*self.silabs_step)" in engine
+    assert 'getattr(self, "silabs_unavailable", False)' in engine

@@ -12,7 +12,7 @@ from .bsconfig import GBBS_BIN
 from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings, octagonLowSrCapable, lowSrFloorConfigurable
 from . import bssilabs
 from .bschips import tunerChipsLine
-from .bsconfig import (BOX_MODEL, BOX_NAME, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
+from .bsconfig import (BOX_MODEL, BOX_NAME, OCTAGON_DRIVER, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
 from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
 from .bsscreens import BlindscanState
@@ -449,6 +449,7 @@ class BlindscanEngineMixin(object):
 
 	def prepareScanData(self, orb, pol, band, is_scan):
 		print("[Blindscan][prepareScanData] started")
+		self.silabs_step = (orb, pol, band, is_scan)
 		self.is_runable = False
 		self.adjust_freq = True
 		self.orb_position = orb[0]
@@ -729,7 +730,7 @@ class BlindscanEngineMixin(object):
 	def silabsCommand(self, tunername, orb, pol, band, tab_pol, tab_hilow, start_if, end_if):
 		"""Worker command for this step, or None when the vendor tool runs it."""
 		self.silabs_output = None
-		if not config.blindscan.silabs_engine.value or self.session.nav.getRecordings():
+		if not config.blindscan.silabs_engine.value or self.session.nav.getRecordings() or getattr(self, "silabs_unavailable", False):
 			return None
 		try:
 			if not bssilabs.capable(tunername):
@@ -818,6 +819,15 @@ class BlindscanEngineMixin(object):
 		if status and not self.scan_aborted:
 			message = self.silabs_output.message or str(status)
 			print("[Blindscan][silabs] tuner worker ended with status %d: %s" % (status, message))
+			if status == bssilabs.candidate_scan.UNAVAILABLE:
+				# The worker could not take this tuner and has not touched it.
+				# Run this step, and the rest of this session's scans, with the vendor tool.
+				self.silabs_unavailable = True
+				self.blindscan_container = None
+				self.releaseFrontend()
+				clear_scan_status(self.feid)
+				self.prepareScanData(*self.silabs_step)
+				return
 			if not self.silabs_output.seen:
 				self.blindscan_container = None
 				self.abortScanWithError(_("The tuner scan stopped: %s") % message)
@@ -1180,7 +1190,7 @@ class BlindscanEngineMixin(object):
 	# short (about a minute and a half for the whole Ku band on 101W).
 
 	def useDualSrPass(self):
-		if config.blindscan.start_symbol.value != 0 or not BOX_NAME.startswith("sf8008"):
+		if config.blindscan.start_symbol.value != 0 or not OCTAGON_DRIVER:
 			return False
 		if not octagonLowSrCapable():
 			return False

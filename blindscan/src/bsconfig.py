@@ -37,6 +37,8 @@ elif fileExists("/proc/stb/info/boxtype") and not fileExists("/proc/stb/info/hwm
 			BOX_MODEL = "octagon"
 		elif BOX_NAME.startswith("pulse4k"):
 			BOX_MODEL = "abcom" # AB-COM PULSe 4K / 4K mini: Hi3798MV200 + Si2166D, same SoC family as the SF8008
+		elif BOX_NAME == "ustym4kpro":
+			BOX_MODEL = "uclan"
 		if p == 1 and BOX_NAME.startswith("sf"):
 			BOX_NAME = "sf8008-Supreme"
 		nimfile.close()
@@ -85,6 +87,12 @@ elif fileExists("/proc/stb/info/boxtype"):
 
 	except:
 		pass
+
+
+# The TNAP ustym4kpro image runs the SF8008 hi-dvb.ko and ships its scan tool
+# (octagon-blindscan), so it scans the Octagon way under its own name. A stock
+# ustym4kpro driver set has no such tool and keeps uclan-blindscan.
+OCTAGON_DRIVER = BOX_NAME.startswith("sf8008") or (BOX_NAME == "ustym4kpro" and fileExists("/usr/bin/octagon-blindscan"))
 
 
 # root2gold based on https://github.com/DigitalDevices/dddvb/blob/master/apps/pls.c

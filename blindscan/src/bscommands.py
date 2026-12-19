@@ -1,5 +1,5 @@
 from __future__ import print_function
-from .bsconfig import (BOX_MODEL, BOX_NAME, _blindscans2Nims, getAdapterFrontend, isGbbsNim, GBBS_BIN)
+from .bsconfig import (BOX_MODEL, BOX_NAME, OCTAGON_DRIVER, _blindscans2Nims, getAdapterFrontend, isGbbsNim, GBBS_BIN)
 from .bsdriver import vuplusKspsCapable
 import os
 from .bsdriver import supportsLowSymbolRate, octagonLowSrCapable
@@ -115,14 +115,14 @@ def build_scan_command(tunername, bin_name,
             cmd = "qviart_blindscan %d %d %d %d %d %d %d %d %d %d" % (temp_start_int_freq, temp_end_int_freq, start_symbol, stop_symbol, tab_pol[pol], tab_hilow[band], feid, nim_socket, is_c_band_scan, orb)
         else:
             raise _ToolNotFound(tools)
-    elif BOX_NAME.startswith("ustym"):
+    elif BOX_NAME.startswith("ustym") and not OCTAGON_DRIVER:
         tools = "/usr/bin/uclan-blindscan"
         if os.path.exists(tools):
             cmd = "uclan-blindscan %d %d %d %d %d %d %d %d %d %d" % (temp_start_int_freq, temp_end_int_freq, start_symbol, stop_symbol, tab_pol[pol], tab_hilow[band], feid, nim_socket, is_c_band_scan, orb)
             return (cmd, "", False)  # adjust_freq must be set to False
         else:
             raise _ToolNotFound(tools)
-    elif BOX_NAME.startswith("sf8008") or BOX_NAME == "sf4008":
+    elif OCTAGON_DRIVER or BOX_NAME == "sf4008":
         # Si2166D and AVL62X1 (Supreme) both go through octagon-blindscan and
         # hi-dvb.ko. Symbol rate arguments: below 100 = MS/s, the stock meaning;
         # 100 and above = kS/s, understood only by the patched tool

@@ -1,7 +1,8 @@
 """Si2166D satellite seek with bounded failed-lock recovery.
 
 The demodulator and its RDA tuner are driven over I2C from user space while an
-idle DVB frontend keeps the LNB supply. Supported: Dream One, Octagon SF8008."""
+idle DVB frontend keeps the LNB supply. Supported: Dream One, Octagon SF8008,
+Uclan Ustym 4K Pro with the SF8008 driver."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
@@ -47,8 +48,12 @@ HARDWARE = (
     )), (3, 3), ((0x64, 0x0a), (0x67, 0x0b)), (0x4f8,), (0x65, 7, 8, 9, 10, 11, 4), True, True, MAX_IF,
         (-1, -65, -42, 4, 57, 118, 220, 309, 311, 378, 502, 724, 1051)),
     # Octagon SF8008 with Si2166D inputs: 27 MHz RDA5815M, RDA5815M_Set in hi-dvb.ko.
+    # The Uclan Ustym 4K Pro runs the same module with the same load parameters
+    # (hi_vendor=3 hi_device=3) and only its receiver name changed. Its entry
+    # is taken from the SF8008 and has not been measured on a Ustym 4K Pro.
     Hardware(Path('/lib/modules/4.4.35/extra/hi-dvb.ko'), frozenset((
         'eceec128b771cb23b3a877125c87ad299a74194308793c04b1451db6dd5c2251',  # TNAP r6
+        '5e759c9bf3a4bf2db9d6b2ec6cb7433185e50ccb9c8a6973899d4beaaabbbc33',  # TNAP r6 named ustym4kpro
     )), (2, 1), ((0x64, 0x0c), (0x65, 0x0c)), (0x5f8,), (7, 8, 9, 10, 11, 0x2b, 4), False, False, 2250000,
         (-3, -11, 5, 135, 193, 284, 387, 482, 530, 541, 801, 1096, 1390)),
 )
