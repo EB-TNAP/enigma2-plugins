@@ -6,7 +6,7 @@ from math import ceil, floor
 from time import monotonic, strftime
 
 MIN_IF, MAX_IF = 950000, 2150000  # kHz, the tuner input range
-C_BAND = (3400000, 4200000)  # kHz shown for an inverted (C-band) LNB
+C_BAND = (3400000, 4200000)  # kHz shown for an inverted (C-band) LNB when band_views gets no c_band range
 MIN_SPAN = 1000  # kHz, the narrowest view
 # The tuner smooths away signals narrower than five or six of its points.
 # A view this narrow is measured again by itself with finer points.
@@ -27,23 +27,42 @@ def median(values):
 	return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def band_views(lnb, c_band_lo=None, polarisations=(VERTICAL, HORIZONTAL)):
+def band_views(lnb, c_band_lo=None, polarisations=(VERTICAL, HORIZONTAL), c_band=None, limits=None):
 	"""List what the selected LNB can show: one entry per polarisation and band.
 
 	lnb is (low oscillator, high oscillator, switch frequency, tone, voltage)
 	in kHz as the blind scan keeps it. c_band_lo maps a polarisation (or None
-	for both) to the oscillator of an inverted LNB in MHz."""
+	for both) to the oscillator of an inverted LNB in MHz. c_band is the
+	(start, stop) satellite range in kHz to show for an inverted LNB, the blind
+	scan's start and stop frequencies (default C_BAND); the oscillator and the
+	tuner input range can narrow it further. limits is the (start, stop)
+	satellite range in kHz of a non-inverted (Ku-band or user-defined) LNB:
+	each band is cut to it and bands outside it are left out. If a range
+	leaves nothing to show, the whole bands are shown."""
+	if limits or c_band:
+		views = _band_views(lnb, c_band_lo, polarisations, c_band, sorted(limits) if limits else None)
+		if views:
+			return views
+	return _band_views(lnb, c_band_lo, polarisations, None, None)
+
+
+def _band_views(lnb, c_band_lo, polarisations, c_band, limits):
 	low_lo, high_lo, threshold = lnb[:3]
+	c_start, c_stop = sorted(c_band or C_BAND)  # a start entered above the stop: the same range
 	views = []
 	for pol in polarisations:
 		if c_band_lo:
 			lo = c_band_lo.get(pol, c_band_lo.get(None, 5150)) * 1000
-			bands = [(None, lo, max(C_BAND[0], lo - MAX_IF), min(C_BAND[1], lo - MIN_IF))]
+			bands = [(None, lo, max(c_start, lo - MAX_IF), min(c_stop, lo - MIN_IF))]
 		elif low_lo != high_lo:
 			bands = [(False, low_lo, low_lo + MIN_IF, threshold), (True, high_lo, threshold, high_lo + MAX_IF)]
 		else:
 			bands = [(None, low_lo, low_lo + MIN_IF, low_lo + MAX_IF)]
 		for high_band, lo, start, stop in bands:
+			if limits and not c_band_lo:  # a non-inverted LNB: only the scan's start-stop range
+				start, stop = max(start, limits[0]), min(stop, limits[1])
+				if stop - start < 1000:
+					continue
 			low, high = sorted((abs(start - lo), abs(stop - lo)))
 			low, high = max(MIN_IF, low), min(MAX_IF, high)
 			if high - low < 1000:

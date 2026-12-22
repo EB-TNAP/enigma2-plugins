@@ -362,6 +362,49 @@ def test_spectrum_views_and_worker_command():
     assert c_band[0]["inverted"] and (c_band[0]["start"], c_band[0]["stop"]) == (3400000, 4200000)
 
 
+def shown(views):
+    return [(view["pol"], view["high_band"], view["start"] // 1000, view["stop"] // 1000) for view in views]
+
+
+def test_spectrum_views_follow_the_scan_range():
+    universal = (9750000, 10600000, 11700000, "band", "polarization")
+    whole = shown(spectrumview.band_views(universal))
+    # The full Ku range changes nothing; a high-band range drops the low band.
+    assert shown(spectrumview.band_views(universal, limits=(10700000, 12750000))) == whole
+    high = [("V", True, 11700, 12200), ("H", True, 11700, 12200)]
+    assert shown(spectrumview.band_views(universal, limits=(11700000, 12200000))) == high
+    assert shown(spectrumview.band_views(universal, limits=(12200000, 11700000))) == high  # start above stop
+    assert shown(spectrumview.band_views(universal, limits=(11000000, 12000000))) == [
+        ("V", False, 11000, 11700), ("V", True, 11700, 12000), ("H", False, 11000, 11700), ("H", True, 11700, 12000)]
+    # A range the LNB cannot receive, or an empty one, still opens the whole bands.
+    assert shown(spectrumview.band_views(universal, limits=(3400000, 4200000))) == whole
+    assert shown(spectrumview.band_views(universal, limits=(11700000, 11700000))) == whole
+    single = (10750000,) * 3 + ("off", "polarization")
+    views = spectrumview.band_views(single, limits=(11700000, 12200000))
+    assert shown(views) == [("V", False, 11700, 12200), ("H", False, 11700, 12200)]
+    assert (views[0]["low"], views[0]["high"]) == (950000, 1450000)
+
+
+def test_spectrum_c_band_views_follow_the_scan_range():
+    lnb = (5150000,) * 3 + ("off", "polarization")
+    views = spectrumview.band_views(lnb, {None: 5150}, c_band=(3700000, 4000000))
+    assert shown(views) == [("V", False, 3700, 4000), ("H", False, 3700, 4000)]
+    assert views[0]["inverted"] and (views[0]["low"], views[0]["high"]) == (1150000, 1450000)
+    assert shown(spectrumview.band_views(lnb, {None: 5150}, c_band=(4000000, 3700000))) == shown(views)
+    # 5750 oscillator: the tuner reaches 3600-4800 MHz, beyond the default 4200.
+    assert shown(spectrumview.band_views(lnb, {None: 5750}))[0] == ("V", False, 3600, 4200)
+    assert shown(spectrumview.band_views(lnb, {None: 5750}, c_band=(3625000, 4800000)))[0] == ("V", False, 3625, 4800)
+    # Band-stacked: each polarisation is cut to what its own oscillator reaches.
+    stack = {"V": 5150, "H": 5750}
+    assert shown(spectrumview.band_views(lnb, stack, c_band=(3625000, 4800000))) == [
+        ("V", False, 3625, 4200), ("H", False, 3625, 4800)]
+    assert shown(spectrumview.band_views(lnb, stack, c_band=(4300000, 4800000))) == [("H", False, 4300, 4800)]
+    # An empty or unreachable range still opens the default band.
+    default = shown(spectrumview.band_views(lnb, {None: 5150}))
+    assert shown(spectrumview.band_views(lnb, {None: 5150}, c_band=(3700000, 3700000))) == default
+    assert shown(spectrumview.band_views(lnb, {None: 5150}, c_band=(4500000, 4800000))) == default
+
+
 def test_plugin_wiring():
     engine = (SRC / "bsengine.py").read_text()
     assert "self.silabs_cmd = self.silabsCommand(" in engine

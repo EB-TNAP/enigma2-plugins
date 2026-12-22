@@ -738,18 +738,50 @@ class BlindscanUIMixin(object):
 	def setSpectrumText(self):
 		self["key_menu"].setText(_("MENU: Spectrum") if self.spectrumTarget() else "")
 
+	def spectrumCBandRange(self):
+		"""The scan's C-band start and stop frequencies in kHz, which the spectrum
+		shows, or None (spectrumview's default range) for other LNBs. The flags are
+		those of the SatBandCheck() that spectrumTarget() just ran."""
+		for scan, start, stop in (
+				(self.is_c_band_scan, self.blindscan_C_band_start_frequency, self.blindscan_C_band_stop_frequency),
+				(self.is_c_band_5750_scan, self.blindscan_C_band_5750_start_frequency, self.blindscan_C_band_5750_stop_frequency),
+				(self.is_c_band_bandstack_scan, self.blindscan_C_band_bandstack_start_frequency, self.blindscan_C_band_bandstack_stop_frequency)):
+			if scan:
+				return start.value * 1000, stop.value * 1000
+		return None
+
+	def spectrumScanRange(self, route):
+		"""(c_band, limits) for band_views(): the scan's start and stop frequencies
+		in kHz, as set on this screen for the LNB type SatBandCheck() found.
+		c_band is for an inverted LNB, limits for a non-inverted one; None leaves
+		spectrumview's default range."""
+		def khz(start, stop):
+			return start.value * 1000, stop.value * 1000
+		inverted = config.blindscan.user_defined_lnb_inversion.value
+		if route.c_band_lo:
+			c_band = self.spectrumCBandRange()
+			if c_band is None and self.user_defined_lnb_scan and inverted and hasattr(self, "blindscan_user_defined_lnb_inverted_start_frequency"):
+				c_band = khz(self.blindscan_user_defined_lnb_inverted_start_frequency, self.blindscan_user_defined_lnb_inverted_stop_frequency)
+			return c_band, None
+		if self.is_Ku_band_scan:
+			return None, khz(self.blindscan_Ku_band_start_frequency, self.blindscan_Ku_band_stop_frequency)
+		if self.user_defined_lnb_scan and not inverted and hasattr(self, "blindscan_user_defined_lnb_start_frequency"):
+			return None, khz(self.blindscan_user_defined_lnb_start_frequency, self.blindscan_user_defined_lnb_stop_frequency)
+		return None, None
+
 	def keySpectrum(self):
 		target = self.spectrumTarget()
 		if not target:
 			return
 		route, feid, sat = target
 		from .spectrumview import SpectrumView, band_views, first_view_order, HORIZONTAL, VERTICAL
-		views = band_views(route.lnb, route.c_band_lo)
+		c_band, limits = self.spectrumScanRange(route)
+		views = band_views(route.lnb, route.c_band_lo, c_band=c_band, limits=limits)
 		if not views:
 			return
 		# Start on the polarisation and band selected for the scan.
 		horizontal = config.blindscan.polarization.value == str(eDVBFrontendParametersSatellite.Polarisation_Horizontal)
-		start = self.blindscan_Ku_band_start_frequency.value * 1000 if self.is_Ku_band_scan else 0
+		start = min(limits) if limits else 0
 		views.sort(key=lambda view: first_view_order(view, HORIZONTAL if horizontal else VERTICAL, start))
 		self.feid = feid
 		self.session.open(SpectrumView, self, views, sat[1], route, feid, sat[0])
