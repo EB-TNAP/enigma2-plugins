@@ -150,3 +150,17 @@ def test_timing_settings_are_put_back_after_each_seek(search):
     frontend.properties = {spectrum_assist.DVBS_SYMBOL_RATE: 27500, spectrum_assist.DVBS2_SYMBOL_RATE: 27500}
     search(two_signals, frontend)
     assert frontend.properties == {spectrum_assist.DVBS_SYMBOL_RATE: 27500, spectrum_assist.DVBS2_SYMBOL_RATE: 27500}
+
+
+def flat_top(frequency):
+    return 61000 if abs(frequency - 1727600) <= 270 else FLOOR
+
+
+def test_flat_topped_carrier_is_not_taken_for_a_lopsided_peak(search):
+    # Equally high points across the top count as their middle.
+    frontend = Frontend()
+    peaks, _, _, _ = search(flat_top, frontend)
+    spectra = [[snapshot(flat_top)], [snapshot(flat_top)]]
+    profiles = [spectrum_assist.stitch(s, spectrum_assist.FINE_STEP) for s in spectra]
+    assert abs(spectrum_assist.fine_crest(profiles, peaks[0]) - peaks[0].frequency) <= spectrum_assist.FINE_STEP
+    assert len(frontend.calls) == 2

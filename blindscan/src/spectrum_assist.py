@@ -406,8 +406,10 @@ def fine_crest(profiles, peak):
                 if i - 1 in profile and i in profile and i + 1 in profile]
         if not span:
             return None
-        top = max(span, key=lambda i: profile[i - 1] + 2 * profile[i] + profile[i + 1])
-        crests.append(top * FINE_STEP)
+        level = {i: profile[i - 1] + 2 * profile[i] + profile[i + 1] for i in span}
+        # Equally high points, as on a flat top, count as their middle.
+        top = [i for i in span if level[i] == max(level.values())]
+        crests.append((top[0] + top[-1]) * FINE_STEP // 2)
     return sum(crests) // len(crests) if crests else None
 
 
