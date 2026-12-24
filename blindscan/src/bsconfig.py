@@ -289,3 +289,25 @@ try:
 	Lastrotorposition = config.misc.lastrotorposition
 except Exception:
 	Lastrotorposition = None
+
+
+# DVB-S2X code rates, as "13/45". Enigma2 names them FEC_13_45 and so on when it
+# has DVB-S2X as a system (TNAP 8).
+S2X_FEC = ("13/45", "9/20", "8/15", "11/20", "5/9", "26/45", "28/45", "23/36", "25/36", "32/45", "13/18", "11/15", "7/9", "77/90")
+S2X_MODULATION = (("Modulation_8APSK_L", "8APSK-L"), ("Modulation_16APSK_L", "16APSK-L"), ("Modulation_32APSK_L", "32APSK-L"))
+
+
+def s2xNames(parm):
+	"""(system, fec, modulation) display names this Enigma2 has for DVB-S2X, each a dict."""
+	system, fec, modulation = {}, {}, {}
+	if hasattr(parm, "System_DVB_S2X"):
+		system[parm.System_DVB_S2X] = "DVB-S2X"
+	for name in S2X_FEC:
+		value = getattr(parm, "FEC_" + name.replace("/", "_"), None)
+		if value is not None:
+			fec[value] = name
+	for attribute, name in S2X_MODULATION:
+		value = getattr(parm, attribute, None)
+		if value is not None:
+			modulation[value] = name
+	return system, fec, modulation

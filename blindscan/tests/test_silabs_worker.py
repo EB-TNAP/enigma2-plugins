@@ -213,7 +213,10 @@ def test_result_line_formats():
 def test_result_lines_for_s2x_and_multistream():
     line, = bssilabs.result_lines(carrier(constellation=24, fec=20, rolloff=5), "VERTICAL", 10600000)
     fields = line.split()
-    assert fields[4] == "DVB-S2X" and fields[7:10] == ["FEC_AUTO", "AUTO", "ROLLOFF_AUTO"]
+    # the DVB-S2X code rate, modulation and roll-off are named, not left automatic
+    assert fields[4] == "DVB-S2X" and fields[7:10] == ["FEC_5_9", "16APSK_L", "ROLLOFF_10"]
+    line, = bssilabs.result_lines(carrier(constellation=20, fec=24, rolloff=6), "VERTICAL", 10600000)
+    assert line.split()[4] == "DVB-S2X" and line.split()[7:10] == ["FEC_25_36", "16APSK", "ROLLOFF_5"]
     lines = bssilabs.result_lines(carrier(rate=34286, constellation=20, fec=9, rolloff=6, multistream=True,
                                           streams=[[0, 20, 9], [5, 3, 13]]), "VERTICAL", 10600000)
     assert [line.split()[10:] for line in lines] == [["1", "0", "0"], ["1", "5", "0"]]

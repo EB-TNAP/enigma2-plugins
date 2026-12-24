@@ -885,19 +885,23 @@ class BlindscanEngineMixin(object):
 
 	def _parseResultLine(self, data):
 		"""One 'OK ...' line from a blindscan binary -> transponder, or None.
-		Carriers reported as DVB-S2X are tuned as DVB-S2 (enigma2 has no S2X
-		system value) but remembered in self.gbbs_s2x so the S2X identity is
-		kept for the on-screen lists and the /tmp transponder files."""
+		A carrier reported as DVB-S2X gets that system and its own code
+		rate, modulation and roll-off when this Enigma2 has them. On an
+		Enigma2 without DVB-S2X it is tuned as DVB-S2 with automatic values
+		and only remembered in self.gbbs_s2x, so the lists still name it."""
 		if len(data) < 10 or data[0] != 'OK': # and self.dataIsGood(data):
 			return None
 		parm = eDVBFrontendParametersSatellite()
 		sys = {"DVB-S": parm.System_DVB_S,
 			"DVB-S2": parm.System_DVB_S2,
-			"DVB-S2X": parm.System_DVB_S2}
+			"DVB-S2X": getattr(parm, "System_DVB_S2X", parm.System_DVB_S2)}
 		qam = {"QPSK": parm.Modulation_QPSK,
 			"8PSK": parm.Modulation_8PSK,
 			"16APSK": parm.Modulation_16APSK,
 			"32APSK": parm.Modulation_32APSK,
+			"8APSK_L": getattr(parm, "Modulation_8APSK_L", parm.Modulation_Auto),
+			"16APSK_L": getattr(parm, "Modulation_16APSK_L", parm.Modulation_Auto),
+			"32APSK_L": getattr(parm, "Modulation_32APSK_L", parm.Modulation_Auto),
 			"AUTO": parm.Modulation_Auto}  # SF4008 octagon-blindscan: the kernel thread drops the constellation
 		inv = {"INVERSION_OFF": parm.Inversion_Off,
 			"INVERSION_ON": parm.Inversion_On,
@@ -913,9 +917,16 @@ class BlindscanEngineMixin(object):
 			"FEC_3_5": parm.FEC_3_5,
 			"FEC_9_10": parm.FEC_9_10,
 			"FEC_NONE": parm.FEC_None}
+		for name in bsconfig.S2X_FEC:  # "13/45" -> FEC_13_45, where this Enigma2 has it
+			name = "FEC_" + name.replace("/", "_")
+			if hasattr(parm, name):
+				fec[name] = getattr(parm, name)
 		roll = {"ROLLOFF_20": parm.RollOff_alpha_0_20,
 			"ROLLOFF_25": parm.RollOff_alpha_0_25,
 			"ROLLOFF_35": parm.RollOff_alpha_0_35,
+			"ROLLOFF_15": getattr(parm, "RollOff_alpha_0_15", parm.RollOff_auto),
+			"ROLLOFF_10": getattr(parm, "RollOff_alpha_0_10", parm.RollOff_auto),
+			"ROLLOFF_5": getattr(parm, "RollOff_alpha_0_05", parm.RollOff_auto),
 			"ROLLOFF_AUTO": parm.RollOff_auto}
 		pilot = {"PILOT_ON": parm.Pilot_On,
 			"PILOT_OFF": parm.Pilot_Off,
@@ -975,7 +986,8 @@ class BlindscanEngineMixin(object):
 		self.gbbs_log_file = None
 
 	def isS2X(self, parm):
-		return id(parm) in getattr(self, "gbbs_s2x", {})
+		s2x = getattr(eDVBFrontendParametersSatellite, "System_DVB_S2X", None)
+		return (s2x is not None and parm.system == s2x) or id(parm) in getattr(self, "gbbs_s2x", {})
 
 	def dropGbbsPending(self):
 		for p in getattr(self, "gbbs_pending", []):
@@ -1069,7 +1081,9 @@ class BlindscanEngineMixin(object):
 		precise = any(x[0] % 1000 for x in self.gbbs_log)
 		out.append("# before the known/duplicate/adjacent-satellite filters. Frequencies are %s.\n" % (
 			"in kHz (patched dvb.ko)" if precise else "to the nearest MHz"))
-		out.append("# DVB-S2X carriers are tuned and scanned as DVB-S2 by enigma2.\n#\n")
+		if not hasattr(eDVBFrontendParametersSatellite, "System_DVB_S2X"):
+			out.append("# DVB-S2X carriers are tuned and scanned as DVB-S2 by enigma2.\n")
+		out.append("#\n")
 		out.append("# %-10s %-3s %-9s %-8s %-7s %-5s %s\n" % ("Freq(MHz)", "Pol", "SR(kS/s)", "System", "Mod", "FEC", "ISI"))
 		for f, p, sr, sysname, mod, fec, isi in sorted(self.gbbs_log, key=lambda x: (x[0], x[1], x[6])):
 			out.append("  %-10s %-3s %-9d %-8s %-7s %-5s %s\n" % (bsconfig.freqMHz(f), p, sr // 1000, sysname, mod, fec, isi))

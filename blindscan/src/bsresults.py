@@ -75,6 +75,9 @@ class BlindscanResultsMixin:
 			eDVBFrontendParametersSatellite.Modulation_8PSK: "8PSK",
 			eDVBFrontendParametersSatellite.Modulation_16APSK: "16APSK",
 			eDVBFrontendParametersSatellite.Modulation_32APSK: "32APSK"}
+		s2x_system, _s2x_fec, s2x_modulation = bsconfig.s2xNames(eDVBFrontendParametersSatellite)
+		sysmap.update(s2x_system)
+		qammap.update(s2x_modulation)
 		found = list(self.tmp_tplist) + list(pending)
 		if not found:
 			return _("Scanning... no transponders found yet.")
@@ -276,8 +279,8 @@ class BlindscanResultsMixin:
 				tmp_tp.append('t2mi_plp_id="%d"' % tp.t2mi_plp_id)
 				if hasattr(tp, "t2mi_pid") and tp.t2mi_plp_id < eDVBFrontendParametersSatellite.T2MI_Default_Pid:
 					tmp_tp.append('t2mi_pid="%d"' % tp.t2mi_pid)
-			# enigma2 has no DVB-S2X system value: tuned as DVB-S2 (system="1"),
-			# but keep what the tuner actually reported for the operator.
+			# The system is "2" where Enigma2 has DVB-S2X, else "1" (DVB-S2);
+			# the note names it for the operator either way.
 			tmp_tp.append('/> <!-- DVB-S2X -->\n' if self.isS2X(tp) else '/>\n')
 			xml.append(' '.join(tmp_tp))
 		xml.append('	</sat>\n')

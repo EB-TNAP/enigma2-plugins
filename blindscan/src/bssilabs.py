@@ -20,10 +20,16 @@ POLL_MS = 300
 WORKER_NAME = "Si2166D"
 
 # Si2183 status codes as the worker reports them.
-MODULATION = {3: "QPSK", 14: "8PSK", 20: "16APSK", 21: "32APSK", 26: "32APSK"}
+# The DVB-S2X modulations, code rates and roll-off values are named too: Enigma2
+# keeps them when it has DVB-S2X as a system, and takes them as automatic when not.
+MODULATION = {3: "QPSK", 14: "8PSK", 20: "16APSK", 21: "32APSK", 26: "32APSK",
+	23: "8APSK_L", 24: "16APSK_L", 25: "32APSK_L"}
 FEC = {1: "FEC_1_2", 2: "FEC_2_3", 3: "FEC_3_4", 4: "FEC_4_5", 5: "FEC_5_6", 7: "FEC_7_8",
-	8: "FEC_8_9", 9: "FEC_9_10", 13: "FEC_3_5"}
-ROLLOFF = {0: "ROLLOFF_35", 1: "ROLLOFF_25", 2: "ROLLOFF_20"}
+	8: "FEC_8_9", 9: "FEC_9_10", 13: "FEC_3_5",
+	16: "FEC_13_45", 17: "FEC_9_20", 18: "FEC_8_15", 19: "FEC_11_20", 20: "FEC_5_9", 21: "FEC_26_45",
+	22: "FEC_28_45", 23: "FEC_23_36", 24: "FEC_25_36", 25: "FEC_32_45", 26: "FEC_13_18", 27: "FEC_11_15",
+	28: "FEC_7_9", 29: "FEC_77_90"}
+ROLLOFF = {0: "ROLLOFF_35", 1: "ROLLOFF_25", 2: "ROLLOFF_20", 4: "ROLLOFF_15", 5: "ROLLOFF_10", 6: "ROLLOFF_5"}
 PILOT = {0: "PILOT_OFF", 1: "PILOT_ON"}
 PLS_GOLD = 1
 

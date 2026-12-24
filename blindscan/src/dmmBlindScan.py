@@ -409,7 +409,7 @@ class SatelliteTransponderSearchSupport:
 		parm.orbital_position = d.get("orbital_position", self.orb_pos)
 		parm.system = d.get("system", eDVBFrontendParametersSatellite.System_DVB_S)
 		parm.modulation = d.get("modulation", eDVBFrontendParametersSatellite.Modulation_QPSK)
-		if parm.system == eDVBFrontendParametersSatellite.System_DVB_S2:
+		if parm.system != eDVBFrontendParametersSatellite.System_DVB_S:
 			parm.rolloff = d.get("rolloff", eDVBFrontendParametersSatellite.RollOff_alpha_0_35)
 			parm.pilot = d.get("pilot", eDVBFrontendParametersSatellite.Pilot_Unknown)
 		if hasattr(parm, "is_id"):

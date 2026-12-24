@@ -660,6 +660,10 @@ class BlindscanUIMixin(object):
 				p.Modulation_8PSK: "8PSK",
 				p.Modulation_16APSK: "16APSK",
 				p.Modulation_32APSK: "32APSK"}
+			s2x_system, s2x_fec, s2x_modulation = bsconfig.s2xNames(p)
+			sys.update(s2x_system)
+			fec.update(s2x_fec)
+			qam.update(s2x_modulation)
 			sysname = "DVB-S2X" if self.isS2X(p) else sys.get(p.system, "")
 			tp_str = "%s%s %d FEC %s %s %s" % (bsconfig.freqMHz(p.frequency), pol.get(p.polarisation, ""), p.symbol_rate // 1000, fec.get(p.fec, ""), sysname, qam.get(p.modulation, ""))
 			if p.is_id > eDVBFrontendParametersSatellite.No_Stream_Id_Filter:
