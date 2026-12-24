@@ -50,6 +50,20 @@ FINE_BIAS = 55  # kHz
 # Carriers that locked stood 1500 to 5500 above their base. Ripple on the
 # top of a wide carrier stayed below 1000.
 FINE_PROMINENCE = 1000
+# A peak can be two signals side by side. On 97W a 320 ksym/s carrier stands
+# 460 kHz above a steady signal that never locks, and the two read as one
+# peak 700 kHz wide with its center between them. A seek locks the first
+# carrier whose center is above its start: started at the center or above,
+# neither that carrier nor a 149 ksym/s one ever locked. Started below both
+# signals the firmware often stays on the lower one until the time is up.
+# Either way a seek at this peak finds the carrier in about half the tries,
+# with nothing in the spectrum to tell a good try from a bad one, and when
+# it does the lock comes within 3.2 seconds. Where the highest point of a
+# peak is well to one side, a seek that starts just below that point is
+# tried first and, if nothing locked, once more at the end.
+CREST_ASIDE = 100  # kHz from the center of the peak, or a fifth of its width
+CREST_START = 110  # kHz below the carrier center expected at the crest
+CREST_SEEK_SECONDS = 7
 
 
 @dataclass(frozen=True)
@@ -380,6 +394,23 @@ def peak_frame(spectra, peak, low, high):
     return display_window(snapshot, max(low, peak.frequency - span), min(high, peak.frequency + span), peak.frequency)
 
 
+def fine_crest(profiles, peak):
+    """The highest point of a peak in the fine spectra, in kHz, or None.
+
+    profiles are the stitched fine spectra of the two passes. The peak's own
+    frequency is the middle of its half-height width."""
+    crests = []
+    half = peak.width // 2 + FINE_STEP
+    for profile in profiles:
+        span = [i for i in range((peak.frequency - half) // FINE_STEP, (peak.frequency + half) // FINE_STEP + 1)
+                if i - 1 in profile and i in profile and i + 1 in profile]
+        if not span:
+            return None
+        top = max(span, key=lambda i: profile[i - 1] + 2 * profile[i] + profile[i + 1])
+        crests.append(top * FINE_STEP)
+    return sum(crests) // len(crests) if crests else None
+
+
 def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_progress=None, on_trace=None):
     """Run one firmware seek at each narrow peak that both fine captures show.
 
@@ -392,6 +423,7 @@ def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_prog
     if captured is None:
         return None
     fine = repeatable(*captured.profiles, low, high, minimum, maximum)  # strongest first
+    profiles = [stitch(spectra, FINE_STEP) for spectra in captured.passes]
     queue = []
     counts = {}
     for peak in fine:
@@ -419,7 +451,15 @@ def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_prog
         tolerance = max(150, min(400, peak.width // 2 + 100))
         lock = None
         began = time.monotonic()
-        for reference, seconds in NARROW_REFERENCES:
+        crest = fine_crest(profiles, peak)
+        references = NARROW_REFERENCES
+        if crest is not None and abs(crest - peak.frequency) >= max(CREST_ASIDE, peak.width // 5):
+            aimed_seek = (FINE_TIMING, CREST_SEEK_SECONDS, crest + FINE_BIAS)
+            references = (aimed_seek,) + references + (aimed_seek,)
+        for reference, seconds, *aimed in references:
+            target = candidate
+            if aimed:
+                target = Carrier(max(MIN_IF, min(MAX_IF, aimed[0])), candidate.rate)
             # Start above the neighbors, but below the edge of this carrier.
             below = 1000 if reference >= 1000 else max(NARROW_START, min(1000, peak.width))
             # A 360 ksym/s carrier 453 kHz above a locked 290 was missed from
@@ -429,19 +469,22 @@ def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_prog
                 edge = known.frequency + known.rate * 27 // 40
                 if known.frequency < center and edge > center - below:
                     below = max(NARROW_NEIGHBOR, center - edge)
+            if aimed:
+                below = CREST_START
             with ExitStack() as restore:
                 for key in (DVBS2_SYMBOL_RATE, DVBS_SYMBOL_RATE):
                     restore.callback(frontend.set_property, key, frontend.get_property(key))
                     frontend.set_property(key, reference)
                 frontend.command([DD_RESTART])
-                lock = frontend.recover_narrow(candidate, minimum, maximum,
+                lock = frontend.recover_narrow(target, minimum, maximum,
                                                time.monotonic() + seconds + VERY_LOW_LOCK_SECONDS,
                                                tolerance, seconds, below)
             if lock:
                 break
         # The trace file keeps these lines for a later look at a missed carrier.
         print('Narrow peak', peak, lock, 'timing', reference if lock else 'none',
-              'seconds', round(time.monotonic() - began, 1), flush=True)
+              'seconds', round(time.monotonic() - began, 1), 'crest', crest,
+              'from crest' if lock and aimed else '', flush=True)
         checked.append(peak)
         if lock and low <= lock.frequency <= high and minimum <= lock.rate <= maximum and remember(locks, lock):
             added += 1
