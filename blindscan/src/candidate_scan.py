@@ -54,6 +54,8 @@ HARDWARE = (
     Hardware(Path('/lib/modules/4.4.35/extra/hi-dvb.ko'), frozenset((
         'eceec128b771cb23b3a877125c87ad299a74194308793c04b1451db6dd5c2251',  # TNAP r6
         '5e759c9bf3a4bf2db9d6b2ec6cb7433185e50ccb9c8a6973899d4beaaabbbc33',  # TNAP r6 named ustym4kpro
+        'a8f78c65af9438d641a5856fe045946fa5e1114cc9540b7f98f13f6207c8f2d5',  # TNAP r7: tuner programmed in kHz for narrow carriers
+        'ba5792f75fae9a4cf654ff1c2ee7b57700016926cad64052135b556aeec55f42',  # TNAP r7 named ustym4kpro (its r4)
     )), (2, 1), ((0x64, 0x0c), (0x65, 0x0c)), (0x5f8,), (7, 8, 9, 10, 11, 0x2b, 4), False, False, 2250000,
         (-3, -11, 5, 135, 193, 284, 387, 482, 530, 541, 801, 1096, 1390)),
 )

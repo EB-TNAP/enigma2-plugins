@@ -449,6 +449,9 @@ def test_ustym4kpro_scans_the_octagon_way_under_its_own_name():
 def test_ustym4kpro_module_uses_the_sf8008_hardware_entry():
     octagon = entry("hi-dvb.ko")
     assert "5e759c9bf3a4bf2db9d6b2ec6cb7433185e50ccb9c8a6973899d4beaaabbbc33" in octagon.hashes
+    # The driver with the kHz tuner PLL for narrow carriers, under both names.
+    assert "a8f78c65af9438d641a5856fe045946fa5e1114cc9540b7f98f13f6207c8f2d5" in octagon.hashes
+    assert "ba5792f75fae9a4cf654ff1c2ee7b57700016926cad64052135b556aeec55f42" in octagon.hashes
     engine = (SRC / "bsengine.py").read_text()
     assert "if status == bssilabs.candidate_scan.UNAVAILABLE:" in engine
     assert "self.prepareScanData(*self.silabs_step)" in engine
