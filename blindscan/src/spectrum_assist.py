@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from math import ceil, floor
 import time
 
-from candidate_scan import Carrier, DD_MODE, DD_RESTART, forced_mode, DVBS_SYMBOL_RATE, DVBS2_SYMBOL_RATE, MAX_IF, MIN_IF, SCAN_ANALYSIS_BW, remember, stream_table
+from candidate_scan import Carrier, consistent, DD_MODE, DD_RESTART, forced_mode, DVBS_SYMBOL_RATE, DVBS2_SYMBOL_RATE, MAX_IF, MIN_IF, SCAN_ANALYSIS_BW, remember, stream_table
 from candidate_scan import VERY_LOW_LOCK_SECONDS, VERY_LOW_RATE
 
 
@@ -64,6 +64,18 @@ FINE_PROMINENCE = 1000
 CREST_ASIDE = 100  # kHz from the center of the peak, or a fifth of its width
 CREST_START = 110  # kHz below the carrier center expected at the crest
 CREST_SEEK_SECONDS = 7
+
+
+# A wide carrier with a small roll-off can be left without a usable rate.
+# On 93.2W, 4080 V carries 34286 ksym/s 16APSK 5/6 with pilots and roll-off
+# 0.05. The sweep reported 22475 and 18407 ksym/s for it, and a normal tune
+# locked only at the exact rate: 34000 and 34500 found nothing in 30 seconds.
+# Its peak read 35126 kHz wide, 2.4% above the rate. Rate steps from the
+# width reach the header lock, and the tune at the rate measured there gets
+# the time this carrier needs, 0.6 to 6 seconds against 0.6 for its neighbors.
+WIDE_PEAK = 10000   # kHz
+WIDE_ROLLOFF = 1.02  # peak width over symbol rate at the smallest roll-off
+WIDE_AROUND = 45000  # kHz of spectrum either side of a wide estimate
 
 
 @dataclass(frozen=True)
@@ -375,6 +387,37 @@ def capture(frontend, low, high, on_trace=None, unavailable='SPECTRUM_UNAVAILABL
     return captured
 
 
+def wide_peak_lock(frontend, peak, low, high, minimum, maximum):
+    rate = round(peak.width / WIDE_ROLLOFF)
+    if peak.width < WIDE_PEAK or not minimum <= rate <= maximum:
+        return None
+    return frontend.recover_centered_s2(Carrier(peak.frequency, rate), low, high, minimum, maximum)
+
+
+def wide_search(frontend, low, high, minimum, maximum, locks, estimates, on_lock):
+    """Measure the spectrum around wide estimates that did not lock and step the rate at its wide peaks."""
+    tried, measured = [], []
+    for estimate in estimates:
+        if (any(consistent(estimate, lock) for lock in locks)
+                or any(abs(estimate.frequency - center) <= WIDE_AROUND // 2 for center in measured)):
+            continue
+        measured.append(estimate.frequency)
+        first, last = max(low, estimate.frequency - WIDE_AROUND), min(high, estimate.frequency + WIDE_AROUND)
+        captured = capture(frontend, first, last)
+        if captured is None:
+            return
+        for peak in repeatable(*captured.profiles, first, last, minimum, maximum):
+            if (peak.width < WIDE_PEAK or peak.strength < 1100 or covered(peak, locks)
+                    or any(compatible(peak, other) for other in tried)):
+                continue
+            tried.append(peak)
+            began = time.monotonic()
+            lock = wide_peak_lock(frontend, peak, low, high, minimum, maximum)
+            print('Wide peak', peak, lock, 'seconds', round(time.monotonic() - began, 1), flush=True)
+            if lock and remember(locks, lock) and on_lock:
+                on_lock(lock)
+
+
 def covered(peak, locks, bias=COVER_BIAS):
     # Crests read 80 to 148 kHz below the locked centers. Without that
     # allowance a locked 291 ksym/s carrier was tested again as a new peak.
@@ -546,8 +589,11 @@ def search(frontend, low, high, minimum, maximum, locks, attempts, on_lock, on_t
                 on_trace(frame)
         began = time.monotonic()
         lock = acquire(frontend, peak, rates, low, high, minimum, maximum)
+        stepped = lock is None and peak.width >= WIDE_PEAK
+        if stepped:
+            lock = wide_peak_lock(frontend, peak, low, high, minimum, maximum)
         print('Spectrum peak', peak, lock, 'rates', rates[:6], 'after firmware seek' if exact else 'first check',
-              'seconds', round(time.monotonic() - began, 1), flush=True)
+              *(('rate steps',) if stepped else ()), 'seconds', round(time.monotonic() - began, 1), flush=True)
         if lock and remember(locks, lock):
             added += 1
             if on_lock:

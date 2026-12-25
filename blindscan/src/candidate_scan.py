@@ -916,7 +916,7 @@ def primary_sweep(frontend, low, high, minimum, maximum, start, on_lock, on_posi
     return locks, list(dict.fromkeys(attempts))
 
 
-def run(frontend, low, high, minimum, maximum, recover, start, on_lock=None, on_estimate=None, on_unverified=None, assist=None, on_progress=None, narrow=None):
+def run(frontend, low, high, minimum, maximum, recover, start, on_lock=None, on_estimate=None, on_unverified=None, assist=None, on_progress=None, narrow=None, wide=None):
     with frontend.preserve():
         def needs_measurement(carrier):
             return carrier.standard == 9 and carrier.rate >= 1000
@@ -992,6 +992,20 @@ def run(frontend, low, high, minimum, maximum, recover, start, on_lock=None, on_
                 measured = frontend.recover_wide_seek(candidate, low, high, minimum, maximum)
                 if measured and remember(locks, measured) and on_lock:
                     on_lock(measured)
+            # A carrier the firmware locked in the sweep is not given up when
+            # the short center check failed. On 93.2W the 34286 ksym/s 16APSK
+            # carrier at 4080 V took up to 6 seconds on a normal tune.
+            for carrier in check_items('wide', [c for c in unverified if c.rate >= 10000
+                    and not any(consistent(c, lock) for lock in locks)]):
+                measured = frontend.recover_centered_s2(carrier, low, high, minimum, maximum)
+                print('Slow center check', carrier, measured, flush=True)
+                if measured and remember(locks, measured) and on_lock:
+                    on_lock(measured)
+            # The spectrum assist steps the rate at wide peaks itself.
+            if wide and not assist:
+                wide(frontend, low, high, minimum, maximum, locks,
+                     [a.carrier for a in attempts if low <= a.carrier.frequency <= high
+                      and max(10000, minimum) <= a.carrier.rate <= maximum], on_lock)
         captured = None
         if narrow is not None and minimum < NARROW_SPLIT:
             captured = narrow(frontend, low, high, minimum, maximum, locks, on_lock, on_progress)
@@ -1068,6 +1082,9 @@ if __name__ == '__main__':
             from spectrum_assist import narrow_search
             from functools import partial
             narrow = partial(narrow_search, on_trace=report_trace if args.reserved else None)
+        wide = None
+        if args.recover:
+            from spectrum_assist import wide_search as wide
         def progress(phase, frequency, current, total):
             print("PROGRESS", phase, frequency, current, total, flush=True)
 
@@ -1116,6 +1133,6 @@ if __name__ == '__main__':
         if locks is None:
             locks = run(frontend, args.low, args.high, args.minimum, args.maximum, args.recover, start,
                         report("LOCK"), report("ESTIMATE"), report("UNVERIFIED"), assist, progress if args.reserved else None,
-                        narrow)
+                        narrow, wide)
     if args.reserved:
         print(json.dumps([vars(lock) for lock in locks]), flush=True)
