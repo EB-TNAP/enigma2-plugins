@@ -71,10 +71,9 @@ def compose(snapshots, low, high, fine=False, shape=SHAPE):
     if not points:
         return None
     first, last = min(points), max(points)
-    levels, previous = [], band[first]
-    for i in range(first, last + 1):
-        previous = band.get(i, previous)
-        levels.append(previous)
+    if any(i not in band for i in range(first, last + 1)):
+        return None  # a gap between windows is not filled with invented levels
+    levels = [band[i] for i in range(first, last + 1)]
     floor_level = min(levels)
     # Six locked carriers of 148 to 3850 ksym/s read 76 to 101 kHz low in
     # the fine spectrum and two read 1 kHz low and 46 kHz high. Add the

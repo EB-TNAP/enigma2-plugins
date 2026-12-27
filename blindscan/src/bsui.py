@@ -713,7 +713,7 @@ class BlindscanUIMixin(object):
 			self.session.openWithCallback(self.startScanCallback, ServiceScan, [{"transponders": tlist, "feid": self.feid, "flags": flags, "networkid": networkid, "name": BOX_NAME, "blindscan_seconds": self.runtime, "blindscan_finished": self.finished, "start1": start_time1, "tuner": tuner,"freq1": self.start_freq,  "freq2": self.end_freq,  "symbol1": config.blindscan.start_symbol.value,  "symbol2": config.blindscan.stop_symbol.value, "free": config.blindscan.onlyFTA.value}])
 #self.session.openWithCallback(self.startScanCallback, ServiceScan, 
 
-	# --- Si2166D tuner worker: satellite spectrum screen (MENU key) -----------
+	# --- Tuner workers: satellite spectrum screen (MENU key) ------------------
 
 	def silabsCapable(self, tunername):
 		try:
@@ -723,6 +723,15 @@ class BlindscanUIMixin(object):
 			print("[Blindscan][silabs] tuner worker not usable: %s" % str(e))
 			return False
 
+	def spectrumDevice(self, feid):
+		"""The worker module that measures the spectrum on this tuner, or None."""
+		name = nimmanager.nim_slots[feid].description
+		if self.silabsCapable(name):
+			from . import candidate_scan
+			return candidate_scan
+		from . import avl_spectrum
+		return avl_spectrum if avl_spectrum.capable(name, feid) else None
+
 	def spectrumTarget(self):
 		"""(route, tuner slot, (orbital position, name)) of the selected tuner
 		and satellite when the spectrum screen can measure it, else None."""
@@ -730,7 +739,7 @@ class BlindscanUIMixin(object):
 			if not self.scan_nims.value or not self.SatBandCheck():
 				return None
 			feid = int(self.scan_nims.value)
-			if not self.silabsCapable(nimmanager.nim_slots[feid].description):
+			if self.spectrumDevice(feid) is None:
 				return None
 			from . import bssilabs
 			sat = self.satList[feid][self.scan_satselection[int(self.getSelectedSatIndex(feid))].index]
@@ -789,7 +798,7 @@ class BlindscanUIMixin(object):
 		start = min(limits) if limits else 0
 		views.sort(key=lambda view: first_view_order(view, HORIZONTAL if horizontal else VERTICAL, start))
 		self.feid = feid
-		self.session.open(SpectrumView, self, views, sat[1], route, feid, sat[0])
+		self.session.open(SpectrumView, self, views, sat[1], route, feid, sat[0], self.spectrumDevice(feid))
 
 	def keyYellow(self):
 		if bsconfig.XML_FILE and os.path.exists(bsconfig.XML_FILE):

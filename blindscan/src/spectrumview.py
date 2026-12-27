@@ -1,4 +1,5 @@
-"""Whole-band satellite spectrum display for Si2166D inputs (tuner worker, see bssilabs)."""
+"""Whole-band satellite spectrum display. A tuner worker measures: candidate_scan
+for Si2166D inputs, avl_spectrum for Availink AVL62X1 inputs."""
 import json
 import os
 import subprocess
@@ -258,9 +259,14 @@ if Screen is not None:
 			795, 52, 439, 44, 15,  # help
 		])
 
-		def __init__(self, session, owner, views, satellite, route, feid, orb_pos):
+		def __init__(self, session, owner, views, satellite, route, feid, orb_pos, device=None):
 			"""owner gives frontend, prepareFrontend() and releaseFrontend();
-			route is the bssilabs.Route for the satellite on tuner feid."""
+			route is the bssilabs.Route for the satellite on tuner feid;
+			device is the worker module, candidate_scan when not given."""
+			if device is None:
+				from . import candidate_scan as device
+			self.device = device
+			self.coarse = getattr(device, "RESOLUTION", COARSE)
 			Screen.__init__(self, session)
 			self.setTitle("%s - %s" % (_("Satellite spectrum"), satellite))
 			self.owner = owner
@@ -337,6 +343,8 @@ if Screen is not None:
 		def fineJob(self):
 			"""The range a fine measurement for the present view covers. None for a wider view."""
 			trace = self.traces.get(self.index)
+			if not getattr(self.device, "FINE", True):
+				return None
 			if trace is None or self.span is None or self.span > FINE_SPAN:
 				return None
 			return fine_range(self.center, self.span, *extent(trace))
@@ -367,7 +375,6 @@ if Screen is not None:
 				self.startMeasurement(clear_hold=True)
 
 		def startMeasurement(self, clear_hold=False):
-			from . import candidate_scan
 			owner = self.owner
 			self.message = ""
 			self.fine_timer.stop()
@@ -382,7 +389,7 @@ if Screen is not None:
 				store[self.index] = (first, step, levels, None, 0, stamp)
 			if self.session.nav.getRecordings():
 				return self.fail(_("A recording is in progress."))
-			if not candidate_scan.measured_module():
+			if not self.device.measured_module():
 				return self.fail(_("The installed tuner driver is not the measured build."))
 			if not getattr(owner, "frontend", None) and not owner.prepareFrontend():
 				return self.fail(_("Sorry, this tuner is in use."))
@@ -442,7 +449,7 @@ if Screen is not None:
 					self.draw()
 				elif line.startswith(b"SPECTRUM capture "):
 					current, total = line.split()[2:4]
-					self["status"].setText("%s   %s   %s" % (view_label(view), FINE if self.job else COARSE,
+					self["status"].setText("%s   %s   %s" % (view_label(view), FINE if self.job else self.coarse,
 						_("Measuring window %d of %d") % (int(current), int(total))))
 				elif line.strip():
 					self.message = line.decode("utf-8", "replace").strip()
@@ -460,10 +467,9 @@ if Screen is not None:
 				self.refine()
 
 		def startWorker(self):
-			from . import candidate_scan
 			owner = self.owner
 			view = self.views[self.index]
-			cmd = worker_command(candidate_scan.__file__, view, self.feid, self.route.lnb,
+			cmd = worker_command(self.device.__file__, view, self.feid, self.route.lnb,
 				self.route.steps(view["pol"] == HORIZONTAL, view["high_band"], config.sec),
 				self.repeat, to_if(view, *self.job) if self.job else None)
 			if owner.frontend.closeFrontend() != 0:
@@ -519,7 +525,7 @@ if Screen is not None:
 			if (fine is not None and self.span is not None and self.span <= FINE_SPAN
 					and covers(fine, self.center - self.span / 2, self.center + self.span / 2)):
 				return fine, FINE
-			return self.traces.get(self.index), COARSE
+			return self.traces.get(self.index), self.coarse
 
 		def keyWhole(self, number=0):
 			self.center = self.span = None
