@@ -14,6 +14,7 @@ import sys
 from dataclasses import dataclass
 
 from . import candidate_scan
+from .spectrumview import end_worker
 from .switchroute import SwitchRoute, advanced_route, simple_route
 
 POLL_MS = 300
@@ -287,9 +288,6 @@ class Worker:
 		self.timer.stop()
 		process, self.process = self.process, None
 		if process is not None:
-			if process.poll() is None:
-				process.terminate()
-			process.wait()
-			process.stdout.close()
+			end_worker(process)
 
 	sendCtrlC = stop  # the engine's name for it

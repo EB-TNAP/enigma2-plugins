@@ -76,6 +76,13 @@ class Chip(avl.Frontend):
 
 	def transfer(self, address, data, length=0):
 		assert address == self.board.tuner and self.memory[avl.GATE] == 7
+		if self.board.kind == "RDA5815M":
+			self.registers = dict(getattr(self, "registers", {}))
+			self.registers[data[0]] = data[1]
+			if data == bytes((4, 0xc3)):
+				pll = int.from_bytes(bytes(self.registers[register] for register in (7, 8, 9, 10)), "big")
+				self.tuned = pll * 27000 / 2 ** 21
+			return b""
 		if data[0] == 0 and len(data) == 5:
 			fraction = data[2] << 9 | data[3] << 1 | data[4] >> 7
 			self.tuned = (data[1] + (fraction - (fraction >> 16 << 17)) / 131072) * 27000
@@ -89,8 +96,9 @@ def fast(monkeypatch):
 	monkeypatch.setattr(avl.time, "monotonic", lambda: clock[0])
 
 
-def test_the_trace_is_the_sky_and_nothing_else(capsys):
-	chip = Chip()
+@pytest.mark.parametrize("name", sorted(avl.BOARDS))
+def test_the_trace_is_the_sky_and_nothing_else(name, capsys):
+	chip = Chip(avl.BOARDS[name])
 	assert avl.view(chip, 1550000, 1810000)
 	trace = json.loads(capsys.readouterr().out.split("VIEW ")[1])
 	assert trace["first"] >= 1550000 and trace["first"] + (len(trace["levels"]) - 1) * trace["step"] <= 1810001
@@ -140,7 +148,7 @@ def test_the_windows_cover_every_range(low, high):
 
 
 def test_only_measured_receivers_are_offered(monkeypatch):
-	for name, slot, expected in (("osmio4k", 0, True), ("osmio4k", 1, False), ("osmio4kplus", 0, False), (None, 0, False)):
+	for name, slot, expected in (("osmio4k", 0, True), ("osmio4k", 1, False), ("osmio4kplus", 0, False), ("sf8008", 1, True), (None, 0, False)):
 		monkeypatch.setattr(avl, "board", lambda: avl.BOARDS.get(name))
 		assert avl.capable("Availink AVL6261 - TNAP MOD", slot) is expected
 		assert not avl.capable("Availink AVL6762", slot)
@@ -161,9 +169,10 @@ def test_the_screen_command_is_understood(monkeypatch):
 	assert seen == [(True, 0, False, [["quiet", 25]]), (1550000, 1825000, True)]
 
 
-def test_the_tuner_reaches_every_frequency():
+@pytest.mark.parametrize("name", sorted(avl.BOARDS))
+def test_the_tuner_reaches_every_frequency(name):
 	"""1687.5 MHz is 62.5 reference steps: a window there came out 27 MHz off."""
-	chip = Chip()
+	chip = Chip(avl.BOARDS[name])
 	for center in [1687500, 958500, 2146500] + list(range(950000, 2150001, 1237)):
 		chip.tune(center)
 		assert chip.tuned == pytest.approx(center, abs=.2)
@@ -177,3 +186,30 @@ def test_windows_that_disagree_are_refused():
 	assert avl.compose([window(1000000, edge), window(1050000, edge)], 970000, 1080000, SPACING, flat)
 	with pytest.raises(RuntimeError, match="do not agree"):
 		avl.compose([window(1000000, edge), window(1050000, edge - 27000)], 970000, 1080000, SPACING, flat)
+
+
+def test_a_worker_with_a_full_pipe_is_ended_after_its_cleanup(tmp_path):
+	"""Leaving during a measurement froze the SF8008: the worker waited for a
+	reader of its trace and Enigma2 for the end of the worker. Python 3.15
+	writes the rest of an interrupted line at exit; the child does the same."""
+	import os
+	import subprocess
+	import sys
+	import threading
+	done = tmp_path / "tuner-put-back"
+	code = ("import os, signal\n"
+		"def stop(*args): raise SystemExit(143)\n"
+		"signal.signal(signal.SIGTERM, stop)\n"
+		"try:\n    os.write(1, b'ready')\n    os.write(1, b'x' * 1000000)\n"
+		f"finally:\n    os.write(1, b'x' * 100000)\n    open({str(done)!r}, 'w').close()\n")
+	for _ in range(5):
+		process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+		assert process.stdout.read(5) == b"ready"
+		os.set_blocking(process.stdout.fileno(), False)
+		thread = threading.Thread(target=spectrumview.end_worker, args=(process,), daemon=True)
+		thread.start()
+		thread.join(10)
+		stuck = thread.is_alive()
+		process.kill()
+		assert not stuck and done.exists()
+		done.unlink()

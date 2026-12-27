@@ -81,6 +81,11 @@ BOARDS = {
     'osmio4k': Board((2,), 0x14, 0x62, 'AV2018', False,
         (0, -5, -17, -30, -46, -61, -78, -94, -112, -129, -143, -159, -175, -192, -211, -231, -254, -277, -300,
          -320, -337, -352, -361, -369, -382)),
+    # Octagon SF8008 with AVL62X1 inputs. 82 windows of receiver noise at
+    # irregular spacings on input B, sides equal within 0.03 dB. Input A has
+    # the same demodulator and tuner; its shape was not measured by itself.
+    'sf8008': Board((2, 1), 0x15, 0x0c, 'RDA5815M', False,
+        (0, -1, -1, 1, 5, 10, 17, 24, 33, 42, 51, 60, 69, 79, 86, 93, 97, 102, 104, 105, 105, 102, 97, 88, 75)),
 }
 
 
@@ -205,6 +210,16 @@ class Frontend:
                 write(0x0c, 0x96)
                 time.sleep(.02)
                 locked = self.transfer(self.board.tuner, b'\x0b', 1)[0] & 1
+            elif self.board.kind == 'RDA5815M':  # as RDA5815M_Set() in hi-dvb.ko, 27 MHz reference
+                write(4, 0xc1)
+                write(0x2b, 0x95)
+                for register, value in enumerate(round(center * (1 << 21) / 27000).to_bytes(4, 'big'), 7):
+                    write(register, value)
+                write(11, 0x40 | 40)
+                write(4, 0xc3)
+                write(0x2b, 0x97)
+                time.sleep(.02)
+                locked = True  # the tuner gives no lock status that is known to be right
             else:
                 raise RuntimeError(f'Unknown tuner {self.board.kind}')
         finally:

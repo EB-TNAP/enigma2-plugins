@@ -202,6 +202,23 @@ def top_level(*series):
 	return max(10, 5 * (int(highest / 5) + 1))
 
 
+def end_worker(process):
+	"""Stop a tuner worker and wait until it has put the tuner back.
+
+	Its pipe must be non-blocking and is read meanwhile. Python 3.15 finishes an
+	interrupted write when it exits: a trace larger than the pipe then waits for
+	a reader, and a receiver that only waited for the worker froze."""
+	if process.poll() is None:
+		process.terminate()
+	while True:
+		try:
+			process.wait(.02)
+			break
+		except subprocess.TimeoutExpired:
+			read_lines(process.stdout.fileno(), b"")
+	process.stdout.close()
+
+
 def read_lines(pipe, pending):
 	"""Complete lines available on a non-blocking pipe, and the unfinished rest."""
 	while True:
@@ -502,9 +519,7 @@ if Screen is not None:
 			self.fine_timer.stop()
 			self.settling = None
 			if self.worker is not None:
-				if self.worker.poll() is None:
-					self.worker.terminate()
-				self.worker.wait()
+				end_worker(self.worker)
 				self.closeWorker()
 
 		def fail(self, text):
