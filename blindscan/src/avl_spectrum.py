@@ -69,6 +69,7 @@ class Board:
     demod: int
     tuner: int
     kind: str      # tuner type: AV2018 or RDA5815M
+    raises: bool   # the driver can raise the LNB voltage
     shape: tuple   # hundredths of a dB a window reads high every SHAPE_SPACING points from its center
 
 
@@ -77,7 +78,7 @@ BOARDS = {
     # differ by less than 0.02 dB after removing the tilt that joining
     # windows cannot tell from a gain step. No reading at a fixed place in the
     # window stood out by more than 0.13 dB.
-    'osmio4k': Board((2,), 0x14, 0x62, 'AV2018',
+    'osmio4k': Board((2,), 0x14, 0x62, 'AV2018', False,
         (0, -5, -17, -30, -46, -61, -78, -94, -112, -129, -143, -159, -175, -192, -211, -231, -254, -277, -300,
          -320, -337, -352, -361, -369, -382)),
 }
@@ -94,6 +95,11 @@ def capable(tunername, slot):
     """Whether this input is one the worker was measured with."""
     entry = board()
     return entry is not None and 'AVL62' in tunername and 0 <= slot < len(entry.buses)
+
+
+def ignores_raised_voltage():
+    entry = board()
+    return entry is not None and not entry.raises
 
 
 def measured_module():

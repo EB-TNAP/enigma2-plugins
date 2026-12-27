@@ -65,10 +65,11 @@ class Route:
 		return self.switch.steps(horizontal, high_band, sec, self.command_13v)
 
 
-def find_route(nim_slots, feid, orb_pos):
+def find_route(nim_slots, feid, orb_pos, ignore_raised=False):
 	"""The Route for a satellite from the tuner configuration, or None when
 	the worker cannot reproduce that setup (unicable, raised LNB voltage, an
-	LNB with two oscillators the plugin does not know)."""
+	LNB with two oscillators the plugin does not know). ignore_raised is for a
+	tuner driver that cannot raise the voltage: the setting changes nothing there."""
 	from Components.config import ConfigNothing
 	nimconfig = nim_slots[feid].config
 	if nimconfig.configMode.value == "equal":
@@ -88,7 +89,7 @@ def find_route(nim_slots, feid, orb_pos):
 		if lnbnum == 0 and sats in ("3601", "3602", "3603", "3604"):
 			lnbnum = 65 + int(sats) - 3601
 		lnb = nimconfig.advanced.lnb[lnbnum]
-		if isinstance(lnb, ConfigNothing) or lnb.increased_voltage.value:
+		if isinstance(lnb, ConfigNothing) or (lnb.increased_voltage.value and not ignore_raised):
 			return None
 		lof = lnb.lof.value
 		c_band_lo = None

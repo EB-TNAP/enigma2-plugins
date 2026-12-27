@@ -325,6 +325,7 @@ def test_route_for_c_band_and_user_defined_lnbs(config_stub):
 
 def test_no_route_for_setups_the_worker_cannot_reproduce(config_stub):
     assert bssilabs.find_route([advanced_nim(increased_voltage=True)], 0, 2608) is None
+    assert bssilabs.find_route([advanced_nim(increased_voltage=True)], 0, 2608, True) == bssilabs.find_route([advanced_nim()], 0, 2608)
     assert bssilabs.find_route([advanced_nim(lof="user_defined", lofl=9750, lofh=10600)], 0, 2608) is None
     assert bssilabs.find_route([advanced_nim(lof="unicable")], 0, 2608) is None
     assert bssilabs.find_route([advanced_nim(diseqcMode="unicable_user")], 0, 2608) is None

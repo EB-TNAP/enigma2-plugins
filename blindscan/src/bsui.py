@@ -739,11 +739,13 @@ class BlindscanUIMixin(object):
 			if not self.scan_nims.value or not self.SatBandCheck():
 				return None
 			feid = int(self.scan_nims.value)
-			if self.spectrumDevice(feid) is None:
+			device = self.spectrumDevice(feid)
+			if device is None:
 				return None
 			from . import bssilabs
 			sat = self.satList[feid][self.scan_satselection[int(self.getSelectedSatIndex(feid))].index]
-			route = bssilabs.find_route(nimmanager.nim_slots, feid, sat[0])
+			ignores = getattr(device, "ignores_raised_voltage", None)
+			route = bssilabs.find_route(nimmanager.nim_slots, feid, sat[0], bool(ignores and ignores()))
 			return (route, feid, sat) if route else None
 		except Exception as e:
 			print("[Blindscan][silabs] no spectrum for this selection: %s" % str(e))
