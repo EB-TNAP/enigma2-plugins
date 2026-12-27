@@ -7,7 +7,7 @@ from Components.NimManager import getConfigSatlist, nimmanager
 from Screens.Console import Console
 from Screens.MessageBox import MessageBox
 from Screens.ServiceScan import ServiceScan
-from time import time
+from time import monotonic, time
 import os
 from . import bsconfig
 from .bsconfig import (BOX_MODEL, BOX_NAME, XML_BLINDSCAN_DIR, _unsupportedNims, Lastrotorposition)
@@ -680,7 +680,8 @@ class BlindscanUIMixin(object):
 		global runtime
 		start_time1 = self.start_time
 		runtime = int(time() - self.start_time)
-		self.runtime = int(time() - self.start_time)
+		self.runtime = runtime
+		self.finished = monotonic()  # ServiceScan reports the time until it starts as idle
 		xml_location = self.createSatellitesXMLfile(self.tmp_tplist, XML_BLINDSCAN_DIR)
 		if config.blindscan.search_type.value == "services": # Do a service scan
 			self.startScan(True, self.tmp_tplist)
@@ -707,9 +708,9 @@ class BlindscanUIMixin(object):
 		if config.blindscan.onlyFTA.value:
 			flags |= eComponentScan.scanOnlyFree
 		if config.blindscan.search_type.value == "transponders":
-			self.session.openWithCallback(self.startScanCallback, ServiceScan, [{"transponders": tlist, "feid": self.feid, "flags": flags, "networkid": networkid, "name": BOX_NAME, "start": runtime, "tuner": tuner,"freq1": self.start_freq,  "freq2": self.end_freq,  "symbol1": config.blindscan.start_symbol.value,  "symbol2": config.blindscan.stop_symbol.value,"free": config.blindscan.onlyFTA.value }])
+			self.session.openWithCallback(self.startScanCallback, ServiceScan, [{"transponders": tlist, "feid": self.feid, "flags": flags, "networkid": networkid, "name": BOX_NAME, "blindscan_seconds": self.runtime, "blindscan_finished": self.finished, "tuner": tuner,"freq1": self.start_freq,  "freq2": self.end_freq,  "symbol1": config.blindscan.start_symbol.value,  "symbol2": config.blindscan.stop_symbol.value,"free": config.blindscan.onlyFTA.value }])
 		if config.blindscan.search_type.value == "services":
-			self.session.openWithCallback(self.startScanCallback, ServiceScan, [{"transponders": tlist, "feid": self.feid, "flags": flags, "networkid": networkid, "name": BOX_NAME, "start1": start_time1, "tuner": tuner,"freq1": self.start_freq,  "freq2": self.end_freq,  "symbol1": config.blindscan.start_symbol.value,  "symbol2": config.blindscan.stop_symbol.value, "free": config.blindscan.onlyFTA.value}])
+			self.session.openWithCallback(self.startScanCallback, ServiceScan, [{"transponders": tlist, "feid": self.feid, "flags": flags, "networkid": networkid, "name": BOX_NAME, "blindscan_seconds": self.runtime, "blindscan_finished": self.finished, "start1": start_time1, "tuner": tuner,"freq1": self.start_freq,  "freq2": self.end_freq,  "symbol1": config.blindscan.start_symbol.value,  "symbol2": config.blindscan.stop_symbol.value, "free": config.blindscan.onlyFTA.value}])
 #self.session.openWithCallback(self.startScanCallback, ServiceScan, 
 
 	# --- Si2166D tuner worker: satellite spectrum screen (MENU key) -----------
