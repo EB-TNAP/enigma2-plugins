@@ -6,8 +6,8 @@ until the flag is cleared. This worker starts such a step for each window,
 reads the spectrum and halts the step before the carrier search begins.
 
 Only what the demodulator measured is printed. A window that fails twice, a
-buffer the firmware did not write or a gap between windows ends the
-measurement without a VIEW line."""
+buffer the firmware did not write, a gap between windows or neighbors that
+keep disagreeing end the measurement without a VIEW line."""
 import argparse
 from contextlib import ExitStack
 import ctypes
@@ -43,6 +43,7 @@ CAPTURE_SECONDS = 3  # a capture takes 0.27 seconds
 # overlaps of good windows stayed below 80 and 130. 114 of 142 overlaps shifted by
 # 27 MHz exceed one of these limits: a second check, not a proof.
 DISAGREEMENT, MEAN_DISAGREEMENT = 110, 180
+REPEATS = 8  # a carrier that comes and goes in an overlap needs a few attempts to be the same in both windows
 MARKER = 0xa5c35a3c  # written to the buffer first; still there means nothing was measured
 MARKED = (0, 1024, HALF, 3072, POINTS - 1)
 
@@ -60,6 +61,14 @@ PSD_READY = 0x450            # 8 bit
 BUFFER = 0x218000            # POINTS linear power values of 32 bit
 GATE = 0x11801c              # 32 bit, tuner behind the demodulator: 7 open, 6 closed
 HALT, BLIND_SCAN = 3, 9
+
+
+class Disagreement(RuntimeError):
+    """The window at this place in frequency order does not fit the one before."""
+
+    def __init__(self, index):
+        super().__init__('Neighboring windows do not agree. Is another receiver moving the dish?')
+        self.index = index
 
 
 @dataclass(frozen=True)
@@ -287,10 +296,10 @@ def compose(windows, low, high, spacing, shape):
     The filter shape is taken off each window and its gain matched where it
     overlaps the one before. Every point is a reading of the window whose
     center is nearest. None when some point of the range was not measured.
-    RuntimeError when two windows show a different sky where they overlap: a
+    Disagreement when two windows show a different sky where they overlap: a
     mistuned window, or a dish or polarisation that changed meanwhile."""
     power, distance = {}, {}
-    for center, levels in sorted(windows):
+    for index, (center, levels) in enumerate(sorted(windows)):
         window = {}
         for offset in range(-KEEP, KEEP + 1):
             window[round(center / spacing) + offset] = levels[HALF + offset] - shape_at(offset, shape)
@@ -300,7 +309,7 @@ def compose(windows, low, high, spacing, shape):
         gain = median(differences) if differences else 0
         apart = [abs(value - gain) for value in differences]
         if apart and (median(apart) > DISAGREEMENT or sum(apart) / len(apart) > MEAN_DISAGREEMENT):
-            raise RuntimeError('Neighboring windows do not agree. Is another receiver moving the dish?')
+            raise Disagreement(index)
         middle = round(center / spacing)
         for point, level in window.items():
             if abs(point - middle) < distance.get(point, POINTS):
@@ -315,15 +324,27 @@ def compose(windows, low, high, spacing, shape):
 
 def sweep(frontend, low, high):
     order = centers(low, high, frontend.spacing)
+    def capture(center):
+        try:
+            return center, frontend.capture(center)
+        except (RuntimeError, OSError):
+            return center, frontend.capture(center)
     windows = []
     for index, center in enumerate(order, 1):
         print('SPECTRUM capture', index, len(order), flush=True)
+        windows.append(capture(center))
+    for repeat in range(REPEATS + 1):
         try:
-            levels = frontend.capture(center)
-        except (RuntimeError, OSError):
-            levels = frontend.capture(center)
-        windows.append((center, levels))
-    return compose(windows, low, high, frontend.spacing, frontend.board.shape)
+            return compose(windows, low, high, frontend.spacing, frontend.board.shape)
+        except Disagreement as error:
+            # A carrier that switches on and off is not the same in both
+            # windows (11940 V on 99W does). Measure the two again: the trace
+            # is still made of readings that agree.
+            if repeat == REPEATS:
+                raise
+            print('SPECTRUM_REPEAT', order[error.index], flush=True)
+            for place in (error.index - 1, error.index):
+                windows[place] = capture(order[place])
 
 
 def view(frontend, low, high, repeat=False):

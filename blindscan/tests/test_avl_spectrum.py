@@ -213,3 +213,27 @@ def test_a_worker_with_a_full_pipe_is_ended_after_its_cleanup(tmp_path):
 		process.kill()
 		assert not stuck and done.exists()
 		done.unlink()
+
+
+@pytest.mark.parametrize("bursts,shown", [(0, True), (1, True), (5, True), (100, False)])
+def test_a_carrier_that_comes_and_goes_is_measured_again(bursts, shown, capsys):
+	"""11940 V on 99W: two windows meet on a carrier that is not always there."""
+	low, high = 1000000, 1100000
+	order = avl.centers(low, high, SPACING)
+	assert len(order) == 2
+	calls = []
+	def capture(center):
+		calls.append(center)
+		on = center == order[1] and (len(calls) + 1) // 2 <= bursts
+		edge = (order[0] + order[1]) / 2
+		return [3000 if on and center + (i - avl.HALF) * SPACING > edge else 1000 for i in range(avl.POINTS)]
+	frontend = SimpleNamespace(capture=capture, spacing=SPACING, board=SimpleNamespace(shape=(0,) * 25))
+	if shown:
+		trace = avl.sweep(frontend, low, high)
+		assert max(trace["levels"]) == 0  # only the windows that agree
+		assert len(calls) == 2 * (bursts + 1)
+	else:
+		with pytest.raises(RuntimeError, match="do not agree"):
+			avl.sweep(frontend, low, high)
+		assert len(calls) == 2 * (avl.REPEATS + 1)
+	assert capsys.readouterr().out.count("SPECTRUM_REPEAT") == min(bursts, avl.REPEATS)

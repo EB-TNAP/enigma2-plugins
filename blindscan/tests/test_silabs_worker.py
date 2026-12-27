@@ -424,7 +424,7 @@ def test_plugin_wiring():
     worker = (SRC / "candidate_scan.py").read_text()
     assert "if args.band_trace:" in worker and worker.index("if args.band_trace:") < worker.index("locks = run(frontend")
     screens = (SRC / "bsscreens.py").read_text()
-    assert "def drawBand(self, band, lo, inverted, position, locks):" in screens
+    assert "def drawBand(self, band, lo, inverted, position, locks, title=None):" in screens
     assert "def drawSpectrum(self, frame, lo, inverted, locks):" in screens and "self.spectrumShown" in screens
     plugin = (SRC / "plugin.py").read_text()
     assert '"menu": self.keySpectrum' in plugin and 'name="key_menu"' in plugin

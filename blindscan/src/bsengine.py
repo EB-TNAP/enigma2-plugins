@@ -10,7 +10,7 @@ import os
 from . import bsconfig
 from .bsconfig import GBBS_BIN
 from .bsdriver import supportsLowSymbolRate, applyLowSymbolRateSettings, octagonLowSrCapable, lowSrFloorConfigurable
-from . import bssilabs
+from . import avl_spectrum, bssilabs
 from .bschips import tunerChipsLine
 from .bsconfig import (BOX_MODEL, BOX_NAME, OCTAGON_DRIVER, BLINDSCAN_STEP_SETTLE_MS, XML_BLINDSCAN_DIR,
                        _supportNimType, _blindscans2Nims, getMisPlsValue, root2gold, isGbbsNim)
@@ -18,6 +18,7 @@ from .bscommands import build_scan_command, _HardwareNotSupported, _ToolNotFound
 from .bsscreens import BlindscanState
 from .bsverify import verifyDebugException
 from .bsseek import useDriverSeek
+from .spectrumview import HORIZONTAL, VERTICAL, worker_command
 from .bssignalmonitor import set_scan_status, clear_scan_status
 from . import bsdropped
 
@@ -298,7 +299,9 @@ class BlindscanEngineMixin(object):
 		# tuner_slot pins the panel's live signal monitor/graph to the tuner
 		# actually being blindscanned (same source of truth as self.feid,
 		# which prepareScanData() hasn't set yet at this point).
-		self.panel = self.session.openWithCallback(self.panelClosed, BlindscanState, init_progress, init_action, [], tuner_slot=int(self.scan_nims.value))
+		self.resetSpectrum()
+		self.panel = self.session.openWithCallback(self.panelClosed, BlindscanState, init_progress, init_action, [], tuner_slot=int(self.scan_nims.value),
+			spectrum=[] if self.spectrum_capable else None)
 		self.blindscan_session = self.panel
 		# The scan panel fully covers this config screen for the whole multi-step scan.
 		# Hide it so the compositor stops blending a screen nobody can see. panelClosed()
@@ -589,6 +592,9 @@ class BlindscanEngineMixin(object):
 		# the step. It needs the frontend closed, so it is launched like the
 		# SF4008 tool, once the activation tune and the dish have settled.
 		self.silabs_cmd = self.silabsCommand(tunername, orb, pol, band, tab_pol, tab_hilow, temp_start_int_freq, temp_end_int_freq)
+		if not self.silabs_cmd:
+			# AVL62X1: the same way, the step's spectrum before the vendor tool.
+			self.silabs_cmd = self.spectrumCommand(orb, pol, band, tab_pol, tab_hilow, temp_start_int_freq, temp_end_int_freq)
 		try:
 			cmd, async_cmd, adjust_freq_override = (" ".join(self.silabs_cmd), "", None) if self.silabs_cmd else build_scan_command(
 				tunername=tunername,
@@ -758,8 +764,130 @@ class BlindscanEngineMixin(object):
 			self.silabs_status = _("blindscan seek starting")
 		return cmd
 
+	# --- AVL62X1: measured spectrum of each scan step (avl_spectrum) ----------
+	# The worker measures the step's range, then the step starts over with the
+	# vendor tool. The measurement stays on the panel during the search and on
+	# the result screen. Without one the panel says so and the scan goes on.
+
+	def resetSpectrum(self):
+		self.spectrum_segments = {}   # (orbital position, pol, band) -> segment, or None when it failed
+		self.spectrum_running = None  # key of the segment being measured
+		self.spectrum_current = None  # segment of the running step
+		self.spectrum_reason = ""     # why the last measurement failed
+		slot = int(self.scan_nims.value)
+		self.spectrum_capable = avl_spectrum.capable(nimmanager.nim_slots[slot].description, slot)
+
+	def spectrumCommand(self, orb, pol, band, tab_pol, tab_hilow, start_if, end_if):
+		"""Worker command that measures this step, or None when there is
+		nothing (more) to measure and the vendor tool can start."""
+		self.spectrum_running = self.spectrum_current = None
+		if not getattr(self, "spectrum_capable", False):
+			return None
+		key = (orb[0], pol, band)
+		if key in self.spectrum_segments:
+			self.spectrum_current = self.spectrum_segments[key]
+			self.showSpectrum()
+			return None
+		self.spectrum_segments[key] = None
+		self.spectrum_reason = _("The tuner is needed for a recording.") if self.session.nav.getRecordings() else ""
+		try:
+			route = None if self.spectrum_reason else bssilabs.find_route(nimmanager.nim_slots, self.feid, orb[0], avl_spectrum.ignores_raised_voltage())
+			low, high = max(avl_spectrum.MIN_IF, int(start_if) * 1000), min(avl_spectrum.MAX_IF, int(end_if) * 1000)
+			if route is None or low >= high:
+				self.showSpectrum()
+				return None
+			horizontal = tab_pol[pol] in (eDVBFrontendParametersSatellite.Polarisation_Horizontal, eDVBFrontendParametersSatellite.Polarisation_CircularLeft)
+			high_band = bool(tab_hilow[band])
+			cmd = worker_command(avl_spectrum.__file__, dict(low=low, high=high, high_band=high_band, pol=HORIZONTAL if horizontal else VERTICAL),
+				self.feid, route.lnb, route.steps(horizontal, high_band, config.sec))
+		except Exception as e:
+			print("[Blindscan][spectrum] no measurement for this step: %s" % str(e))
+			self.spectrum_reason = str(e)
+			self.showSpectrum()
+			return None
+		lof, inverted = self.droppedPassLof(pol, band)
+		self.spectrum_current = dict(pol=self.droppedPolLetter(pol), horizontal=horizontal, band=None, lo=lof * 1000,
+			inverted=inverted, base=self.universal_lo_freq[band] * 1000, locks=[])
+		self.spectrum_running = key
+		self.silabs_output = bssilabs.Output("", 0)
+		self.silabs_status = _("measuring the spectrum")
+		return cmd
+
+	def spectrumData(self, data):
+		_results, progress = self.silabs_output.feed(data)
+		if progress:
+			self.step_line = _("Measuring spectrum window %d of %d") % progress[2:]
+			self.silabs_status = _("spectrum window %d of %d") % progress[2:]
+			set_scan_status(self.feid, self.silabs_status)
+
+	def spectrumClosed(self, status):
+		"""The worker has put the tuner back: run the step with the vendor tool."""
+		key, self.spectrum_running = self.spectrum_running, None
+		if status == 0 and self.silabs_output.band:
+			self.spectrum_current["band"] = self.silabs_output.band
+			self.spectrum_segments[key] = self.spectrum_current
+		else:
+			self.spectrum_reason = self.silabs_output.message
+			print("[Blindscan][spectrum] not measured, status %s: %s" % (status, self.silabs_output.message))
+		self.step_line = ""
+		self.blindscan_container = None
+		self.releaseFrontend()
+		clear_scan_status(self.feid)
+		if not self.scan_aborted:
+			self.prepareScanData(*self.silabs_step)
+
+	def showSpectrum(self, position=None):
+		if not self.panel or not getattr(self, "spectrum_capable", False):
+			return
+		segment = self.spectrum_current
+		if segment is None:
+			self.panel.drawNoSpectrum(_("The spectrum of this step could not be measured."), getattr(self, "spectrum_reason", ""))
+		elif segment["band"]:
+			self.panel.drawBand(segment["band"], segment["lo"], segment["inverted"], position, segment["locks"], _("Spectrum %s") % segment["pol"])
+
+	def markSpectrum(self):
+		"""Mark the carriers the vendor tool has printed so far in this step."""
+		segment = getattr(self, "spectrum_current", None)
+		if not segment:
+			return
+		added = False
+		for line in self.full_data.split("\n")[:-1]:
+			data = line.split()
+			if len(data) >= 10 and data[0] == "OK" and data[2].isdigit() and data[3].isdigit():
+				lock = (int(data[2]) - segment["base"], int(data[3]) // 1000)
+				if not avl_spectrum.MIN_IF <= lock[0] <= avl_spectrum.MAX_IF:  # printed as satellite frequency
+					lock = (abs(int(data[2]) - segment["lo"]), lock[1])
+				if lock not in segment["locks"]:
+					segment["locks"].append(lock)
+					added = True
+		if added:
+			self.showSpectrum()
+
+	def measuredSpectrum(self, tplist):
+		"""Segments for the result screen with the listed transponders as
+		marks, or None when this tuner has no spectrum."""
+		if not getattr(self, "spectrum_capable", False):
+			return None
+		segments = []
+		for key, segment in self.spectrum_segments.items():
+			if segment is None or key[0] != self.orb_position:
+				continue
+			band = segment["band"]
+			last = band["first"] + (len(band["levels"]) - 1) * band["step"]
+			locks = []
+			for tp in tplist:
+				tuner = segment["lo"] - tp.frequency if segment["inverted"] else tp.frequency - segment["lo"]
+				lock = (tuner, tp.symbol_rate // 1000)
+				if (tp.polarisation in (tp.Polarisation_Horizontal, tp.Polarisation_CircularLeft)) == segment["horizontal"] and band["first"] <= tuner <= last and lock not in locks:
+					locks.append(lock)
+			segments.append(dict(segment, locks=locks))
+		return segments
+
 	def silabsLaunch(self):
 		if not self.frontend or self.frontend.closeFrontend() != 0:
+			if getattr(self, "spectrum_running", None):
+				self.spectrumClosed(-1)
+				return
 			self.abortScanWithError(_("Blindscan cannot start: tuner %s could not be handed to the scan engine.") % chr(65 + self.feid))
 			return
 		set_scan_status(self.feid, self.silabs_status)
@@ -773,6 +901,9 @@ class BlindscanEngineMixin(object):
 		set_scan_status(self.feid, self.silabs_status)
 
 	def silabsData(self, data):
+		if getattr(self, "spectrum_running", None):
+			self.spectrumData(data)
+			return
 		had_band = self.silabs_output.band is not None
 		results, progress = self.silabs_output.feed(data)
 		band = self.silabs_output.band
@@ -815,6 +946,9 @@ class BlindscanEngineMixin(object):
 			self.gbbsLiveUpdate(text)
 
 	def silabsClosed(self, status):
+		if getattr(self, "spectrum_running", None):
+			self.spectrumClosed(status)
+			return
 		self.step_line = ""
 		if status and not self.scan_aborted:
 			message = self.silabs_output.message or str(status)
@@ -880,6 +1014,7 @@ class BlindscanEngineMixin(object):
 		data_str = data_str.decode()
 		print("[Blindscan][blindscanContainerAvail]", data_str)
 		self.full_data = self.full_data + data_str
+		self.markSpectrum()
 		if getattr(self, "gbbs_scan", False) or getattr(self, "octagon_live", False):
 			self.gbbsLiveUpdate(data_str)
 
@@ -1312,6 +1447,7 @@ class BlindscanEngineMixin(object):
 		else:
 			lo, hi = lof + a, lof + b
 		self.step_line = _("Scan step: %d - %d MHz   (found %s)") % (lo, hi, latest.group(3))
+		self.showSpectrum(b * 1000)
 
 	# --- rotor settle timing, borrowed from PositionerSetup (ui.py) ---------
 	# PositionerSetup does not trust isRotorMoving() either; it estimates the

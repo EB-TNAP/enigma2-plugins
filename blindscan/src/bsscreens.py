@@ -67,7 +67,7 @@ class BlindscanState(ConfigListScreen, Screen):
 	"""
 
 
-	def __init__(self, session, progress, post_action, tp_list, finished=False, tuner_slot=None):
+	def __init__(self, session, progress, post_action, tp_list, finished=False, tuner_slot=None, spectrum=None):
 		Screen.__init__(self, session)
 		self.skinName = ["BlindscanStateTNAP"]
 		Screen.setTitle(self, _("                                           Blind scan state-" + BOX_NAME))
@@ -100,6 +100,11 @@ class BlindscanState(ConfigListScreen, Screen):
 		# width/height must match the Canvas widget size= in the skin
 		self.signalGraph = SweepSignalGraph(self["signalgraph"], 760, 254)
 		self.spectrumShown = False  # the canvas holds a spectrum window of the tuner worker
+		# On a tuner whose scan steps are measured first the canvas belongs to
+		# those measurements: the signal graph is not drawn. spectrum is None on
+		# other tuners, else the segments to show, empty before the first.
+		self.spectrumHeld = spectrum is not None
+		self.spectrumSegments = spectrum or []
 		# resume the trace accumulated by the previous screen (config menu
 		# or progress panel) instead of wiping it - notably this is what
 		# stops the end-of-scan results screen from abruptly resetting a
@@ -191,6 +196,12 @@ class BlindscanState(ConfigListScreen, Screen):
 		self.close(False)
 
 	def _graphRestoreInitial(self):
+		if self.spectrumHeld:
+			if self.spectrumSegments:
+				self.drawSegments(self.spectrumSegments)
+			else:
+				self.drawNoSpectrum(_("The spectrum was not measured.") if self.finished else _("Waiting for the spectrum..."))
+			return
 		restore_sweep_history(self.tunerSlot, self.signalGraph)
 
 	def updateDishMonitor(self):
@@ -203,6 +214,8 @@ class BlindscanState(ConfigListScreen, Screen):
 			# read ONCE per tick, feed both the text line and the graph
 			reading = self.dishMonitor.read(slot)
 			self["dishmonitor"].setText(format_reading_text(slot, reading))
+			if self.spectrumHeld:
+				return
 			paused = bool(reading and reading.get("paused"))
 			if self.spectrumShown:
 				if paused:
@@ -272,7 +285,75 @@ class BlindscanState(ConfigListScreen, Screen):
 			label(x0 + span // 2, bottom + 30, span - span // 2, _("Lock %.3f / %d kSym/s") % (rf(freq) / 1000.0, rate), locked, align=RT_HALIGN_RIGHT)
 		canvas.flush()
 
-	def drawBand(self, band, lo, inverted, position, locks):
+	def drawNoSpectrum(self, text, reason=""):
+		"""Say that there is no measurement instead of drawing something else."""
+		canvas = self["signalgraph"]
+		width, height = 760, 254  # the Canvas widget size in the skin
+		canvas.fill(0, 0, width, height, 0x101c28)
+		canvas.writeText(10, height // 2 - 14, width - 20, 28, 0xe2ebf1, 0x101c28, gFont("Regular", 20), text, RT_HALIGN_CENTER)
+		if reason:
+			canvas.writeText(10, height // 2 + 18, width - 20, 50, 0x8fa3b0, 0x101c28, gFont("Regular", 16), reason, RT_HALIGN_CENTER)
+		canvas.flush()
+
+	def drawSegments(self, segments):
+		"""Show the measured spectrum of a whole scan, one row per polarisation.
+		Each segment has the polarisation letter, the worker's VIEW line, the
+		oscillator in kHz, whether it inverts, and locks as (tuner kHz, ksym/s).
+		The low and high band share a row; each keeps its own power scale."""
+		canvas = self["signalgraph"]
+		width, height = 760, 254  # the Canvas widget size in the skin
+		bg, grid, fg, trace, locked = 0x101c28, 0x374958, 0xe2ebf1, 0x55c8ed, 0x6ee5a1
+		canvas.fill(0, 0, width, height, bg)
+		x0, x1 = 10, width - 11
+		def rf(segment, freq):
+			return segment["lo"] - freq if segment["inverted"] else segment["lo"] + freq
+		def ends(segment):
+			band = segment["band"]
+			return sorted((rf(segment, band["first"]), rf(segment, band["first"] + (len(band["levels"]) - 1) * band["step"])))
+		rows = []
+		for segment in segments:
+			if segment["pol"] not in rows:
+				rows.append(segment["pol"])
+		start = min(ends(segment)[0] for segment in segments)
+		stop = max(ends(segment)[1] for segment in segments)
+		def xpos(freq):
+			return x0 + int(round((x1 - x0) * (freq - start) / float(stop - start)))
+		row_height = (height - 26) // len(rows)
+		for index, pol in enumerate(rows):
+			mine = [segment for segment in segments if segment["pol"] == pol]
+			top, bottom = index * row_height + 30, (index + 1) * row_height - 4
+			for i in range(3):
+				y = top + (bottom - top) * i // 2
+				canvas.line(x0, y, x1, y, grid)
+			ceilings, found = [], 0
+			for segment in mine:
+				levels = segment["band"]["levels"]
+				if segment["inverted"]:
+					levels = levels[::-1]
+				ceiling = max(1000, 500 * (max(levels) // 500 + 1))
+				ceilings.append("%d" % (ceiling // 100))
+				left, right = (xpos(freq) for freq in ends(segment))
+				columns = max(2, min(right - left + 1, len(levels)))
+				previous = None
+				for i in range(columns):
+					first = i * len(levels) // columns
+					level = max(levels[first:max(first + 1, (i + 1) * len(levels) // columns)])
+					point = (left + (right - left) * i // (columns - 1), bottom - (bottom - top) * level // ceiling)
+					if previous is not None:
+						canvas.line(previous[0], previous[1], point[0], point[1], trace)
+					previous = point
+				for freq, rate in segment["locks"]:
+					canvas.fill(xpos(rf(segment, freq)) - 1, top - 6, 3, 10, locked)
+				found += len(segment["locks"])
+			y = index * row_height + 2
+			canvas.writeText(x0, y, 370, 22, fg, bg, gFont("Regular", 16), _("Spectrum %s, 0 to %s dB relative power") % (pol, " / ".join(ceilings)), 0)
+			canvas.writeText(x0 + 370, y, x1 - x0 - 369, 22, locked, bg, gFont("Regular", 16), _("Found here: %d") % found, RT_HALIGN_RIGHT)
+		third = (x1 - x0 + 1) // 3
+		for i, value, align in ((0, "%d" % round(start / 1000.0), 0), (1, "MHz", RT_HALIGN_CENTER), (2, "%d" % round(stop / 1000.0), RT_HALIGN_RIGHT)):
+			canvas.writeText(x0 + i * third, height - 24, third, 22, fg, bg, gFont("Regular", 16), value, align)
+		canvas.flush()
+
+	def drawBand(self, band, lo, inverted, position, locks, title=None):
 		"""Show the spectrum of the scan step with the place being searched.
 		band is the worker's VIEW line (tuner kHz of the first point, kHz per
 		point, levels in hundredths of a dB), position the tuner kHz the
@@ -299,7 +380,7 @@ class BlindscanState(ConfigListScreen, Screen):
 		def label(x, y, w, value, color=fg, size=18, align=0):
 			canvas.writeText(x, y, w, size + 8, color, bg, gFont("Regular", size), value, align)
 		ceiling = max(1000, 500 * (max(levels) // 500 + 1))
-		label(x0, 4, span, _("Spectrum"), size=20)
+		label(x0, 4, span, title or _("Spectrum"), size=20)
 		label(x0, 4, span, _("0 to %d dB relative power") % (ceiling // 100), size=16, align=RT_HALIGN_RIGHT)
 		for i in range(5):
 			y = top + (bottom - top) * i // 4
@@ -321,9 +402,9 @@ class BlindscanState(ConfigListScreen, Screen):
 		if position is not None and left <= position <= right:
 			canvas.fill(xpos(position) - 1, top, 2, bottom - top + 1, target)
 		start, stop = sorted((rf(left), rf(right)))
-		label(x0, bottom + 4, span // 3, "%d" % (start // 1000))
+		label(x0, bottom + 4, span // 3, "%d" % round(start / 1000.0))
 		label(x0 + span // 3, bottom + 4, span // 3, "MHz", size=16, align=RT_HALIGN_CENTER)
-		label(x0 + span * 2 // 3, bottom + 4, span - span * 2 // 3, "%d" % (stop // 1000), align=RT_HALIGN_RIGHT)
+		label(x0 + span * 2 // 3, bottom + 4, span - span * 2 // 3, "%d" % round(stop / 1000.0), align=RT_HALIGN_RIGHT)
 		if position is not None:
 			label(x0, bottom + 30, span // 2, _("Searching at %d MHz") % (rf(position) // 1000), target)
 		label(x0 + span // 2, bottom + 30, span - span // 2, _("Found here: %d") % len(visible), locked, align=RT_HALIGN_RIGHT)
@@ -331,5 +412,6 @@ class BlindscanState(ConfigListScreen, Screen):
 
 	def stopDishMonitor(self):
 		self.dishMonitorTimer.stop()
-		save_sweep_history(self.tunerSlot, self.signalGraph)
+		if not self.spectrumHeld:
+			save_sweep_history(self.tunerSlot, self.signalGraph)
 		self.dishMonitor.close()

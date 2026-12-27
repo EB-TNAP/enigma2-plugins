@@ -688,7 +688,7 @@ class BlindscanUIMixin(object):
 		else: # Display results
 			# tuner_slot: keep the results screen's signal monitor/graph on the
 			# tuner that ran the scan (self.feid, set in prepareScanData()).
-			self.session.openWithCallback(self.startScan, BlindscanState, _("Search completed\n%d transponders found in %d:%02d minutes.\nDetails saved in: %s") % (len(self.tmp_tplist), self.runtime / 60, self.runtime % 60, xml_location) + self.ident_note, "", blindscanStateList, True, tuner_slot=self.feid)
+			self.session.openWithCallback(self.startScan, BlindscanState, _("Search completed\n%d transponders found in %d:%02d minutes.\nDetails saved in: %s") % (len(self.tmp_tplist), self.runtime / 60, self.runtime % 60, xml_location) + self.ident_note, "", blindscanStateList, True, tuner_slot=self.feid, spectrum=self.measuredSpectrum(self.tmp_tplist))
 
 	def startScan(self, *retval):
 		if retval[0] == False:
