@@ -501,6 +501,10 @@ def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_prog
         if crest is not None and abs(crest - peak.frequency) >= max(CREST_ASIDE, peak.width // 5):
             aimed_seek = (FINE_TIMING, CREST_SEEK_SECONDS, crest + FINE_BIAS)
             references = (aimed_seek,) + references + (aimed_seek,)
+        if peak.width < 300 and getattr(getattr(frontend, 'hardware', None), 'loose_seek', False):
+            # A 149 ksym/s carrier 5 dB above the floor on the SF4008 took
+            # the seek 8.3 to 10.2 seconds in four tries out of four.
+            references = references + ((FINE_TIMING, 12),)
         for reference, seconds, *aimed in references:
             target = candidate
             if aimed:
@@ -629,7 +633,53 @@ def quick_candidates(peaks, low, high, minimum, maximum):
     return distinct
 
 
+def seek_rates(frontend, peak, low, high, minimum, maximum):
+    """Symbol rates the firmware locks around a peak, nearest the peak's width first."""
+    narrow = peak.width <= 2000
+    lower = max(int(minimum * .8) if narrow else minimum, int(peak.width * .55))
+    upper = min(maximum, int(peak.width * 1.35))
+    if lower >= upper:
+        return
+    width = max(4000, min(70000, round(peak.width * 1.6 + 1200)))
+    # Most narrow peaks that are no carrier end here: one try costs 3.5 seconds.
+    for bandwidth in (width,) if narrow else (width, 0, min(70000, width * 5 // 4)):
+        frontend.set_property(SCAN_ANALYSIS_BW, (bandwidth + 50) // 100)
+        left = max(MIN_IF, peak.frequency - (bandwidth // 2 if bandwidth else max(2000, peak.width * 4 // 5)))
+        right = min(MAX_IF, peak.frequency + max(500, peak.width // 6))
+        locks, _ = frontend.seek(left, right, lower, upper, time.monotonic() + (3.5 if narrow else 2.1),
+                                 spectrum=None, candidate=None, anywhere=True)
+        yield from sorted({lock.rate for lock in locks}, key=lambda rate: abs(rate - peak.width))
+
+
+def loose_peak(frontend, peak, low, high, minimum, maximum):
+    """Confirm a peak where the seek cannot be trusted with the frequency.
+
+    The spectrum gives the place, the seek the exact symbol rate, and a tune
+    of our own the lock and the center. One rate is tried once."""
+    tried = set()
+    try:
+        for rate in seek_rates(frontend, peak, low, high, minimum, maximum):
+            if any(abs(rate - other) <= max(2, rate // 1000) for other in tried):
+                continue
+            tried.add(rate)
+            frontend.set_property(SCAN_ANALYSIS_BW, 0)
+            lock = acquire(frontend, peak, [rate], low, high, minimum, maximum, quick=True)
+            if lock:
+                return lock
+    except TimeoutError:
+        pass  # the seek stood still in this window
+    if peak.width <= 1650:
+        rates = measured_rates(peak, [], [], minimum, maximum)
+        if peak.width * .6 <= minimum <= peak.width * 1.4:
+            rates = [minimum] + [rate for rate in rates if rate != minimum]
+        if rates:
+            return acquire(frontend, peak, rates[:2], low, high, minimum, maximum, quick=True)
+    return None
+
+
 def quick_peak(frontend, peak, low, high, minimum, maximum):
+    if getattr(getattr(frontend, 'hardware', None), 'loose_seek', False):
+        return loose_peak(frontend, peak, low, high, minimum, maximum)
     # Place the first firmware analysis window over the measured crest.
     # The FFT width estimates a search interval. Only the demod supplies SR.
     width = max(4000, min(70000, round(peak.width * 1.6 + 1200)))

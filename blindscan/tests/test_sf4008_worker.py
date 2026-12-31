@@ -1,0 +1,79 @@
+"""Octagon SF4008: two Si21662 behind the tnap-tunerbus module."""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SRC = Path(__file__).resolve().parent.parent / "src"
+sys.path.insert(0, str(SRC))
+import candidate_scan  # noqa: E402
+import spectrum_assist  # noqa: E402
+
+SF4008 = next(entry for entry in candidate_scan.HARDWARE if entry.name == "Si21662")
+
+
+def test_only_the_sf4008_differs_from_the_measured_receivers():
+    for entry in candidate_scan.HARDWARE:
+        if entry is not SF4008:
+            assert (entry.name, entry.scan_mode, entry.hold, entry.loose_seek) == ("Si2166D", 0, "", False)
+    assert SF4008.scan_mode == SF4008.modes[0] | candidate_scan.INVERT_SPECTRUM
+    assert SF4008.hold == "/dev/tnaptuner" and SF4008.loose_seek
+
+
+class Tuner:
+    """A demodulator whose seek gives the right rate at the wrong place."""
+
+    def __init__(self, rate, loose, reported=8000):
+        self.hardware = SimpleNamespace(loose_seek=loose)
+        self.rate, self.reported, self.seeks = rate, reported, []
+
+    def set_property(self, key, value):
+        pass
+
+    def seek(self, low, high, minimum, maximum, deadline, candidate=None, spectrum=None, anywhere=False, peak_tolerance=0):
+        self.seeks.append((low, high))
+        frequency = 1670000 + self.reported
+        if not minimum <= self.rate <= maximum or not (anywhere or low <= frequency <= high):
+            return [], []
+        return [candidate_scan.Carrier(frequency, self.rate, 9)], []
+
+
+def quick(monkeypatch, tuner, width=34000):
+    asked = []
+
+    def acquire(frontend, peak, rates, low, high, minimum, maximum, quick=False):
+        asked.append((peak.frequency, tuple(rates)))
+        return candidate_scan.Carrier(peak.frequency - 12, rates[0], 9) if rates == [tuner.rate] else None
+
+    monkeypatch.setattr(spectrum_assist, "acquire", acquire)
+    peak = SimpleNamespace(frequency=1670000, width=width)
+    return spectrum_assist.quick_peak(tuner, peak, 1550000, 2050000, 1000, 45000), asked
+
+
+def test_loose_seek_takes_the_place_from_the_spectrum(monkeypatch):
+    lock, asked = quick(monkeypatch, Tuner(34275, True))
+    assert asked == [(1670000, (34275,))]
+    assert (lock.frequency, lock.rate) == (1669988, 34275)
+
+
+def test_the_other_receivers_still_refuse_a_misplaced_lock(monkeypatch):
+    lock, asked = quick(monkeypatch, Tuner(34275, False))
+    assert lock is None and asked == []
+
+
+def test_a_rate_that_does_not_fit_the_peak_is_not_tried(monkeypatch):
+    lock, asked = quick(monkeypatch, Tuner(12000, True))
+    assert lock is None and asked == []
+
+
+def test_capable_needs_the_module(monkeypatch, tmp_path):
+    from test_silabs_worker import bssilabs
+    device = tmp_path / "tnaptuner"
+    entry = SimpleNamespace(name="Si21662", hold=str(device))
+    monkeypatch.setattr(bssilabs, "_measured", None)
+    monkeypatch.setattr(bssilabs.candidate_scan, "hardware", lambda: entry)
+    monkeypatch.setattr(bssilabs.candidate_scan, "measured_module", lambda: True)
+    assert not bssilabs.capable("Si21662")
+    device.write_text("")
+    assert bssilabs.capable("Si21662") and not bssilabs.capable("Si2166D")

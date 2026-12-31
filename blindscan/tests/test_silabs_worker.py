@@ -268,6 +268,7 @@ def test_capable_checks_the_driver_once(monkeypatch):
     calls = []
     monkeypatch.setattr(bssilabs, "_measured", None)
     monkeypatch.setattr(bssilabs.candidate_scan, "measured_module", lambda: calls.append(1) or True)
+    monkeypatch.setattr(bssilabs.candidate_scan, "hardware", lambda: bssilabs.candidate_scan.HARDWARE[1])
     assert not bssilabs.capable("AVL62X1") and calls == []
     assert bssilabs.capable("Si2166D") and bssilabs.capable("Si2166D") and calls == [1]
 

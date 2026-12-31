@@ -18,7 +18,6 @@ from .spectrumview import end_worker
 from .switchroute import SwitchRoute, advanced_route, simple_route
 
 POLL_MS = 300
-WORKER_NAME = "Si2166D"
 
 # Si2183 status codes as the worker reports them.
 # The DVB-S2X modulations, code rates and roll-off values are named too: Enigma2
@@ -41,7 +40,8 @@ _measured = None
 def capable(tunername):
 	"""Whether this receiver's driver is one the worker was measured with."""
 	global _measured
-	if tunername != WORKER_NAME:
+	entry = candidate_scan.hardware()
+	if entry is None or tunername != entry.name or (entry.hold and not os.path.exists(entry.hold)):
 		return False
 	if _measured is None:  # hashes the driver file: once per session
 		_measured = candidate_scan.measured_module()

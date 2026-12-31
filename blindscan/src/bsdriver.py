@@ -132,6 +132,8 @@ def gbbsLowSrCapable():
 OCTAGON_BIN = "/usr/bin/octagon-blindscan"
 # bindscan_tune(): mov r2,r3 / cmp r2,#100 / movlt r1,#1000 / mullt r2,r1,r2
 _OCTAGON_KSPS_MARK = struct.pack("<4I", 0xE1A02003, 0xE3520064, 0xB3A01FFA, 0xB0020291)
+# The SF4008 has a tool of our own with the same meaning of the arguments.
+_OCTAGON_SF4008_MARK = b"OCTAGON-BLINDSCAN-KSPS-SF4008"
 
 _octagon_capable = None
 
@@ -143,7 +145,8 @@ def octagonLowSrCapable():
 	if _octagon_capable is None:
 		try:
 			with open(OCTAGON_BIN, "rb") as f:
-				_octagon_capable = _OCTAGON_KSPS_MARK in f.read()
+				tool = f.read()
+				_octagon_capable = _OCTAGON_KSPS_MARK in tool or _OCTAGON_SF4008_MARK in tool
 		except Exception:
 			_octagon_capable = False
 		print("[Blindscan][bsdriver] octagon-blindscan kS/s symbol rate patch: %s" % _octagon_capable)

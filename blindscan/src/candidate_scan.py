@@ -2,7 +2,8 @@
 
 The demodulator and its RDA tuner are driven over I2C from user space while an
 idle DVB frontend keeps the LNB supply. Supported: Dream One, Octagon SF8008,
-Uclan Ustym 4K Pro with the SF8008 driver."""
+Uclan Ustym 4K Pro with the SF8008 driver, Octagon SF4008 with the
+tnap-tunerbus module."""
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
@@ -35,6 +36,10 @@ class Hardware:
     inputs: bool       # nim_sockets names the inputs A1 and A2
     tuner_max: int     # highest tuner frequency in kHz
     shape: tuple       # how high a 52 kHz spectrum window reads away from its center, see spectrum_view
+    name: str = 'Si2166D'  # what nim_sockets and enigma2 call the frontend
+    scan_mode: int = 0  # DD_MODE to work with, when the driver's own does not have the spectrum sense of the board
+    hold: str = ''     # device that keeps the driver's DVB thread off the demodulator
+    loose_seek: bool = False  # the seek gives exact rates but can be ten MHz off in frequency
 
 
 HARDWARE = (
@@ -58,6 +63,16 @@ HARDWARE = (
         'ba5792f75fae9a4cf654ff1c2ee7b57700016926cad64052135b556aeec55f42',  # TNAP r7 named ustym4kpro (its r4)
     )), (2, 1), ((0x64, 0x0c), (0x65, 0x0c)), (0x5f8,), (7, 8, 9, 10, 11, 0x2b, 4), False, False, 2250000,
         (-3, -11, 5, 135, 193, 284, 387, 482, 530, 541, 801, 1096, 1390)),
+    # Octagon SF4008: two Si21662 and 27 MHz RDA5815M on one bus, which the
+    # tnap-tunerbus module opens to user space. The driver leaves the swapped I
+    # and Q of the board out of DD_MODE: every window came out mirrored about
+    # its center and AFC had the wrong sign. Its DVB thread asks an idle
+    # demodulator for the status too, one in 400 answers went to the wrong side.
+    # The window shape is that of the SF8008, which has the same tuner.
+    Hardware(Path('/lib/modules/4.1.37/extra/linuxtv.ko'), frozenset((
+        '55e6b3c0127541069c1a9f557f38bf647367880690264944bb9b42348b0395a2',  # TNAP r17.tnap4
+    )), (3, 3), ((0x64, 0x0c), (0x67, 0x0e)), (0x4f8,), (7, 8, 9, 10, 11, 0x2b, 4), False, False, 2250000,
+        (-3, -11, 5, 135, 193, 284, 387, 482, 530, 541, 801, 1096, 1390), 'Si21662', 0x5f8, '/dev/tnaptuner', True),
 )
 
 
@@ -95,6 +110,7 @@ DD_STATUS = 0x87
 SCAN_STATUS = 0x30
 SCAN_CTRL = 0x31
 DD_MODE = 0x100a
+TUNER_HOLD = 0x5460  # ioctl of Hardware.hold, argument frontend; released when the device is closed
 INVERT_SPECTRUM = 0x100  # DD_MODE bit the driver sets where the board swaps I and Q
 
 
@@ -371,7 +387,7 @@ class Frontend:
         section = next((item.splitlines()[1:] for item in sockets if item.startswith(f'{slot}:')), [])
         fields = dict(line.strip().split(': ', 1) for line in section if ': ' in line)
         if (slot not in (0, 1) or fields.get('Frontend_Device') != str(slot)
-                or fields.get('Name') != 'Si2166D'
+                or fields.get('Name') != entry.name
                 or (entry.inputs and fields.get('Input_Name') != f'A{slot + 1}')):
             raise RuntimeError('Unexpected frontend mapping')
         if reserved:
@@ -391,13 +407,23 @@ class Frontend:
         fcntl.ioctl(fe, 0x6f43, 1 if horizontal else 0)
         fcntl.ioctl(fe, 0x6f42, 0 if tone else 1)
         time.sleep(.4)
+        if entry.hold:
+            # After the LNB commands: the driver takes the same lock for them.
+            fcntl.ioctl(open_device(stack, entry.hold), TUNER_HOLD, slot)
         self.demod = open_device(stack, f'/dev/i2c-{entry.buses[slot]}')
         self.tuner = open_device(stack, f'/dev/i2c-{entry.buses[slot]}')
         fcntl.ioctl(self.demod, 0x0703, entry.addresses[slot][0])
         self.tuner_address = entry.addresses[slot][1]
         fcntl.ioctl(self.tuner, 0x0703, self.tuner_address)
+        if entry.scan_mode and self.get_property(DD_MODE) == entry.scan_mode:
+            # Left by a scan that was killed: the driver does not write these again.
+            self.set_property(DD_MODE, entry.modes[0])
+            self.set_property(SCAN_ANALYSIS_BW, 0)
         if self.get_property(0x100a) not in entry.modes or self.get_property(0x309) != 0:
             raise RuntimeError('Expected normal satellite auto-detection and default analysis bandwidth')
+        if entry.scan_mode:
+            stack.callback(self.set_property, DD_MODE, self.get_property(DD_MODE))
+            self.set_property(DD_MODE, entry.scan_mode)
 
     def command(self, data, length=1):
         os.write(self.demod, bytes(data))
@@ -778,13 +804,13 @@ class Frontend:
         return dict(first_if_hz=center_hz - count * spacing, bin_spacing_hz=spacing,
                     center_if_hz=center_hz, raw_power=samples)
 
-    def seek(self, low, high, minimum, maximum, deadline, candidate=None, on_lock=None, spectrum=None, on_position=None, recovery_window=False, peak_tolerance=0, tolerance=0, fine=False):
+    def seek(self, low, high, minimum, maximum, deadline, candidate=None, on_lock=None, spectrum=None, on_position=None, recovery_window=False, peak_tolerance=0, tolerance=0, fine=False, anywhere=False):
         locks, attempts = [], []
         wide_retry = candidate is not None and (candidate.rate >= 10000 or peak_tolerance > 0)
         center = low
         furthest = low
         hard_deadline = deadline + MAX_SEEK_EXTENSION
-        primary = candidate is None and spectrum is None
+        primary = candidate is None and spectrum is None and not anywhere
         seen_estimates = set()
 
         def progress_deadline():
@@ -846,7 +872,7 @@ class Frontend:
                         deadline = progress_deadline()
                 elif code == 5:
                     standard = reply[10] & 15
-                    if standard in (8, 9) and low <= frequency <= high and minimum <= rate <= maximum:
+                    if standard in (8, 9) and (anywhere or low <= frequency <= high) and minimum <= rate <= maximum:
                         if standard == 9:
                             status = self.command([DVBS2_STATUS, 0], 13)
                             carrier = Carrier(frequency, rate, 9, status[8] & 63, status[9] & 31,
@@ -871,7 +897,7 @@ class Frontend:
                     raise RuntimeError(f'Unexpected firmware status {reply.hex()}')
                 self.control(2, center)
             else:
-                if candidate is None and spectrum is None:
+                if primary:
                     raise PrimarySeekTimeout(low, high, center, locks, attempts)
         finally:
             self.control(3, 0)
