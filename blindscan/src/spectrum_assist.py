@@ -32,6 +32,7 @@ NARROW_SEEK_SECONDS = 10
 # below, the 444 ksym/s carrier with two carriers under it never locked in
 # 12 seconds.
 NARROW_REFERENCES = ((20000, NARROW_SEEK_SECONDS), (300, 7))  # ksym/s, seek seconds
+NARROW_SECOND_TURNS = 3  # peaks
 NARROW_START = 400  # kHz below the crest, for the low timing setting
 NARROW_NEIGHBOR = 200  # kHz; nearest seek start above a locked carrier below the peak
 # From a timing setting of 700 ksym/s or less the firmware FFT runs at
@@ -485,12 +486,22 @@ def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_prog
         queue.append(peak)
     added = 0
     checked = []
-    for index, peak in enumerate(sorted(queue, key=lambda p: p.frequency), 1):
+    loose = getattr(getattr(frontend, 'hardware', None), 'loose_seek', False)
+
+    def rounds():
+        yield from sorted(queue, key=lambda p: p.frequency)
+        # On the SF4008 the seek leaves a carrier out by chance: 320 ksym/s was
+        # missed in one of three scans. The strongest get a second turn.
+        if loose:
+            yield from sorted(missed, key=lambda p: p.strength, reverse=True)[:NARROW_SECOND_TURNS]
+
+    missed = []
+    for index, peak in enumerate(rounds(), 1):
         if added and covered(peak, locks, FINE_BIAS):
             continue
         center = max(MIN_IF, min(MAX_IF, peak.frequency + FINE_BIAS))
         if on_progress:
-            on_progress('retry', center, index, len(queue))
+            on_progress('retry', center, index, max(index, len(queue)))
         if on_trace:
             frame = peak_frame(captured.passes[-1], peak, low, high)
             if frame:
@@ -506,7 +517,7 @@ def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_prog
         if crest is not None and abs(crest - peak.frequency) >= max(CREST_ASIDE, peak.width // 5):
             aimed_seek = (FINE_TIMING, CREST_SEEK_SECONDS, crest + FINE_BIAS)
             references = (aimed_seek,) + references + (aimed_seek,)
-        if peak.width < 300 and getattr(getattr(frontend, 'hardware', None), 'loose_seek', False):
+        if peak.width < 300 and loose:
             # A 149 ksym/s carrier 5 dB above the floor on the SF4008 took
             # the seek 8.3 to 10.2 seconds in four tries out of four.
             references = references + ((FINE_TIMING, 12),)
@@ -539,7 +550,10 @@ def narrow_search(frontend, low, high, minimum, maximum, locks, on_lock, on_prog
         print('Narrow peak', peak, lock, 'timing', reference if lock else 'none',
               'seconds', round(time.monotonic() - began, 1), 'crest', crest,
               'from crest' if lock and aimed else '', flush=True)
-        checked.append(peak)
+        if peak not in checked:
+            checked.append(peak)
+            if not lock:
+                missed.append(peak)
         if lock and low <= lock.frequency <= high and minimum <= lock.rate <= maximum and remember(locks, lock):
             added += 1
             if on_lock:

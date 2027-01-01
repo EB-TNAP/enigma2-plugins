@@ -110,3 +110,29 @@ def test_a_measured_rate_gets_time_to_lock(monkeypatch, rate, least):
     frontend = SimpleNamespace(get_property=lambda key: 0x5f8, set_property=lambda key, value: None)
     spectrum_assist.acquire(frontend, SimpleNamespace(frequency=1, width=rate), [rate], 0, 9, 1, 2, exact=True)
     assert len(waits) == 2 and min(waits) >= least and max(waits) <= 3.8
+
+
+@pytest.mark.parametrize("loose,turns", [(True, 3), (False, 0)])
+def test_missed_narrow_peaks_get_a_second_turn(monkeypatch, loose, turns):
+    peaks = [spectrum_assist.Peak(1700000 + 9000 * i, 350, 2000 + 100 * i) for i in range(5)]
+    monkeypatch.setattr(spectrum_assist, "capture", lambda *a, **k: SimpleNamespace(profiles=({}, {}), passes=([], [])))
+    monkeypatch.setattr(spectrum_assist, "repeatable", lambda *a: peaks)
+    monkeypatch.setattr(spectrum_assist, "fine_crest", lambda *a: None)
+    monkeypatch.setattr(spectrum_assist, "stitch", lambda *a: {})
+    seeks = []
+
+    def recover(target, *args):
+        seeks.append(target.frequency - spectrum_assist.FINE_BIAS)
+        # the strongest locks only in its second turn
+        if target.frequency == peaks[4].frequency + spectrum_assist.FINE_BIAS and len(seeks) > 10:
+            return candidate_scan.Carrier(target.frequency, 320, 8)
+
+    frontend = SimpleNamespace(hardware=SimpleNamespace(loose_seek=loose), get_property=lambda key: 0,
+                               set_property=lambda key, value: None, command=lambda data: None, recover_narrow=recover)
+    locks = []
+    spectrum_assist.narrow_search(frontend, 1690000, 1745000, 100, 1000, locks, None, lambda *a: None)
+    order = list(dict.fromkeys(seeks[:10]))
+    assert order == [peak.frequency for peak in peaks]
+    second = list(dict.fromkeys(seeks[10:]))
+    assert second == [peak.frequency for peak in peaks[::-1][:turns]]
+    assert [lock.rate for lock in locks] == ([320] if loose else [])
