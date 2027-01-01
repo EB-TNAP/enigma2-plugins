@@ -42,7 +42,7 @@ class Tuner:
 def quick(monkeypatch, tuner, width=34000):
     asked = []
 
-    def acquire(frontend, peak, rates, low, high, minimum, maximum, quick=False):
+    def acquire(frontend, peak, rates, low, high, minimum, maximum, quick=False, exact=False):
         asked.append((peak.frequency, tuple(rates)))
         return candidate_scan.Carrier(peak.frequency - 12, rates[0], 9) if rates == [tuner.rate] else None
 
@@ -100,3 +100,13 @@ def test_shared_rates_fit_the_peak():
     assert spectrum_assist.shared_rates(peak(34500), found) == [34275, 30000]
     assert spectrum_assist.shared_rates(peak(15500), found) == [14995]
     assert spectrum_assist.shared_rates(peak(400), found) == []
+
+
+@pytest.mark.parametrize("rate,least", [(34275, .7), (4998, .7), (2390, 1.4), (2275, 1.4), (1000, 3.5)])
+def test_a_measured_rate_gets_time_to_lock(monkeypatch, rate, least):
+    waits = []
+    monkeypatch.setattr(spectrum_assist.time, "monotonic", lambda: 100)
+    monkeypatch.setattr(spectrum_assist, "confirm_peak", lambda *a, **k: waits.append(a[4] - 100))
+    frontend = SimpleNamespace(get_property=lambda key: 0x5f8, set_property=lambda key, value: None)
+    spectrum_assist.acquire(frontend, SimpleNamespace(frequency=1, width=rate), [rate], 0, 9, 1, 2, exact=True)
+    assert len(waits) == 2 and min(waits) >= least and max(waits) <= 3.8

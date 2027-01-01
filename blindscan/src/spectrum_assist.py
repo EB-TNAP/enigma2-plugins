@@ -298,7 +298,7 @@ def confirm_peak(frontend, peak, rate, standard, deadline, low, high, minimum, m
     return None
 
 
-def acquire(frontend, peak, rates, low, high, minimum, maximum, quick=False):
+def acquire(frontend, peak, rates, low, high, minimum, maximum, quick=False, exact=False):
     with ExitStack() as restore:
         for key in (DD_MODE, DVBS_SYMBOL_RATE, DVBS_AFC_RANGE, DVBS2_AFC_RANGE):
             restore.callback(frontend.set_property, key, frontend.get_property(key))
@@ -312,6 +312,11 @@ def acquire(frontend, peak, rates, low, high, minimum, maximum, quick=False):
             frontend.set_property(DD_MODE, forced_mode(mode, standard))
             for index, rate in enumerate(rates[:6]):
                 dwell = max(.55, min(3.8, 1050 / rate))
+                if exact:
+                    # A rate the demodulator has measured is worth the wait.
+                    # On the SF4008 2390 and 2275 ksym/s took 0.8 and 1.0
+                    # seconds to lock, 4998 ksym/s 0.3.
+                    dwell = max(.7, min(3.8, 3600 / rate))
                 # Bound the cost of a noise peak. Only the best timing
                 # hypothesis per standard gets the full acquisition window.
                 # With the correct rate, the AFC limit above and an explicit
@@ -649,7 +654,8 @@ def seek_rates(frontend, peak, low, high, minimum, maximum, again=False):
     if narrow:
         windows = ((width, 0),)
     elif again:
-        windows = ((width, aside), (0, -aside), (wide, -aside), (width, 0), (0, 0))
+        # Most peaks left by now are no DVB carrier. Two more keep a busy Ku band short.
+        windows = ((width, aside), (0, -aside))
     else:
         windows = ((width, 0), (0, 0), (wide, 0))
     for bandwidth, shift in windows:
@@ -680,7 +686,7 @@ def loose_peak(frontend, peak, low, high, minimum, maximum, locks=(), again=Fals
         # 12 of 12 such tunes locked, in 0.2 to 0.5 seconds.
         tried.add(rate)
         frontend.set_property(SCAN_ANALYSIS_BW, 0)
-        lock = acquire(frontend, peak, [rate], low, high, minimum, maximum, quick=True)
+        lock = acquire(frontend, peak, [rate], low, high, minimum, maximum, quick=True, exact=True)
         if lock:
             return lock
     try:
@@ -689,7 +695,7 @@ def loose_peak(frontend, peak, low, high, minimum, maximum, locks=(), again=Fals
                 continue
             tried.add(rate)
             frontend.set_property(SCAN_ANALYSIS_BW, 0)
-            lock = acquire(frontend, peak, [rate], low, high, minimum, maximum, quick=True)
+            lock = acquire(frontend, peak, [rate], low, high, minimum, maximum, quick=True, exact=True)
             if lock:
                 return lock
     except TimeoutError:
