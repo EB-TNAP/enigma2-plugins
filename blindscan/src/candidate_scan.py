@@ -72,6 +72,7 @@ HARDWARE = (
     # The window shape is that of the SF8008, which has the same tuner.
     Hardware(Path('/lib/modules/4.1.37/extra/linuxtv.ko'), frozenset((
         '55e6b3c0127541069c1a9f557f38bf647367880690264944bb9b42348b0395a2',  # TNAP r17.tnap4
+        'd458fc0ece3bb5c52d036405f14d5d94e1ad4eca4da3b7d0cd17a9eb3bff87dc',  # TNAP r17.tnap5: tuner programmed in kHz for narrow carriers
     )), (3, 3), ((0x64, 0x0c), (0x67, 0x0e)), (0x4f8,), (7, 8, 9, 10, 11, 0x2b, 4), False, False, 2250000,
         (-3, -11, 5, 135, 193, 284, 387, 482, 530, 541, 801, 1096, 1390), 'Si21662', 0x5f8, '/dev/tnaptuner', .6, True),
 )
