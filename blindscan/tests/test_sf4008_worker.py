@@ -77,3 +77,26 @@ def test_capable_needs_the_module(monkeypatch, tmp_path):
     assert not bssilabs.capable("Si21662")
     device.write_text("")
     assert bssilabs.capable("Si21662") and not bssilabs.capable("Si2166D")
+
+
+def test_a_found_rate_is_tried_at_the_neighbor_without_a_seek(monkeypatch):
+    tuner = Tuner(34275, True)
+    asked = []
+
+    def acquire(frontend, peak, rates, *limits, **options):
+        asked.append(rates)
+        return candidate_scan.Carrier(peak.frequency, rates[0], 9)
+
+    monkeypatch.setattr(spectrum_assist, "acquire", acquire)
+    peak = SimpleNamespace(frequency=1630000, width=34500)
+    found = [candidate_scan.Carrier(1670000, 34275, 9), candidate_scan.Carrier(1741000, 14995, 9)]
+    lock = spectrum_assist.quick_peak(tuner, peak, 1550000, 2050000, 1000, 45000, found)
+    assert lock.rate == 34275 and asked == [[34275]] and tuner.seeks == []
+
+
+def test_shared_rates_fit_the_peak():
+    found = [candidate_scan.Carrier(0, rate) for rate in (34275, 34276, 14995, 320, 30000)]
+    peak = lambda width: SimpleNamespace(width=width)
+    assert spectrum_assist.shared_rates(peak(34500), found) == [34275, 30000]
+    assert spectrum_assist.shared_rates(peak(15500), found) == [14995]
+    assert spectrum_assist.shared_rates(peak(400), found) == []

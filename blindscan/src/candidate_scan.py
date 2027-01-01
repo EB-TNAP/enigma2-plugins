@@ -39,6 +39,7 @@ class Hardware:
     name: str = 'Si2166D'  # what nim_sockets and enigma2 call the frontend
     scan_mode: int = 0  # DD_MODE to work with, when the driver's own does not have the spectrum sense of the board
     hold: str = ''     # device that keeps the driver's DVB thread off the demodulator
+    answer_seconds: float = .1  # longest wait for the demodulator; more where the GUI can keep the worker waiting
     loose_seek: bool = False  # the seek gives exact rates but can be ten MHz off in frequency
 
 
@@ -72,7 +73,7 @@ HARDWARE = (
     Hardware(Path('/lib/modules/4.1.37/extra/linuxtv.ko'), frozenset((
         '55e6b3c0127541069c1a9f557f38bf647367880690264944bb9b42348b0395a2',  # TNAP r17.tnap4
     )), (3, 3), ((0x64, 0x0c), (0x67, 0x0e)), (0x4f8,), (7, 8, 9, 10, 11, 0x2b, 4), False, False, 2250000,
-        (-3, -11, 5, 135, 193, 284, 387, 482, 530, 541, 801, 1096, 1390), 'Si21662', 0x5f8, '/dev/tnaptuner', True),
+        (-3, -11, 5, 135, 193, 284, 387, 482, 530, 541, 801, 1096, 1390), 'Si21662', 0x5f8, '/dev/tnaptuner', .6, True),
 )
 
 
@@ -415,9 +416,10 @@ class Frontend:
         fcntl.ioctl(self.demod, 0x0703, entry.addresses[slot][0])
         self.tuner_address = entry.addresses[slot][1]
         fcntl.ioctl(self.tuner, 0x0703, self.tuner_address)
-        if entry.scan_mode and self.get_property(DD_MODE) == entry.scan_mode:
-            # Left by a scan that was killed: the driver does not write these again.
-            self.set_property(DD_MODE, entry.modes[0])
+        if entry.scan_mode:
+            # A killed scan leaves these behind: the driver does not write them again.
+            if self.get_property(DD_MODE) == entry.scan_mode:
+                self.set_property(DD_MODE, entry.modes[0])
             self.set_property(SCAN_ANALYSIS_BW, 0)
         if self.get_property(0x100a) not in entry.modes or self.get_property(0x309) != 0:
             raise RuntimeError('Expected normal satellite auto-detection and default analysis bandwidth')
@@ -427,7 +429,7 @@ class Frontend:
 
     def command(self, data, length=1):
         os.write(self.demod, bytes(data))
-        deadline = time.monotonic() + .1
+        deadline = time.monotonic() + self.hardware.answer_seconds
         failed = None
         while time.monotonic() < deadline:
             reply = os.read(self.demod, length)

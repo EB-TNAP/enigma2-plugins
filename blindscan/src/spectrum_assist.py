@@ -633,7 +633,7 @@ def quick_candidates(peaks, low, high, minimum, maximum):
     return distinct
 
 
-def seek_rates(frontend, peak, low, high, minimum, maximum):
+def seek_rates(frontend, peak, low, high, minimum, maximum, again=False):
     """Symbol rates the firmware locks around a peak, nearest the peak's width first."""
     narrow = peak.width <= 2000
     lower = max(int(minimum * .8) if narrow else minimum, int(peak.width * .55))
@@ -642,23 +642,49 @@ def seek_rates(frontend, peak, low, high, minimum, maximum):
         return
     width = max(4000, min(70000, round(peak.width * 1.6 + 1200)))
     # Most narrow peaks that are no carrier end here: one try costs 3.5 seconds.
-    for bandwidth in (width,) if narrow else (width, 0, min(70000, width * 5 // 4)):
+    # The same window gives a rate at one time and none at another: a 34275
+    # ksym/s carrier stayed out in three windows once in four times.
+    wide = min(70000, width * 5 // 4)
+    aside = min(3000, peak.width // 8)
+    if narrow:
+        windows = ((width, 0),)
+    elif again:
+        windows = ((width, aside), (0, -aside), (wide, -aside), (width, 0), (0, 0))
+    else:
+        windows = ((width, 0), (0, 0), (wide, 0))
+    for bandwidth, shift in windows:
         frontend.set_property(SCAN_ANALYSIS_BW, (bandwidth + 50) // 100)
-        left = max(MIN_IF, peak.frequency - (bandwidth // 2 if bandwidth else max(2000, peak.width * 4 // 5)))
+        left = max(MIN_IF, peak.frequency + shift - (bandwidth // 2 if bandwidth else max(2000, peak.width * 4 // 5)))
         right = min(MAX_IF, peak.frequency + max(500, peak.width // 6))
         locks, _ = frontend.seek(left, right, lower, upper, time.monotonic() + (3.5 if narrow else 2.1),
                                  spectrum=None, candidate=None, anywhere=True)
         yield from sorted({lock.rate for lock in locks}, key=lambda rate: abs(rate - peak.width))
 
 
-def loose_peak(frontend, peak, low, high, minimum, maximum):
+def shared_rates(peak, locks):
+    """Rates of carriers already found that fit a wide peak: neighbors often have the same."""
+    rates = {}
+    for lock in locks:
+        if peak.width > 2000 and peak.width * .75 <= lock.rate <= peak.width * 1.2:
+            rates.setdefault(round(lock.rate / 100), lock.rate)
+    return sorted(rates.values(), key=lambda rate: abs(rate - peak.width))[:3]
+
+
+def loose_peak(frontend, peak, low, high, minimum, maximum, locks=(), again=False):
     """Confirm a peak where the seek cannot be trusted with the frequency.
 
     The spectrum gives the place, the seek the exact symbol rate, and a tune
     of our own the lock and the center. One rate is tried once."""
     tried = set()
+    for rate in shared_rates(peak, locks):
+        # 12 of 12 such tunes locked, in 0.2 to 0.5 seconds.
+        tried.add(rate)
+        frontend.set_property(SCAN_ANALYSIS_BW, 0)
+        lock = acquire(frontend, peak, [rate], low, high, minimum, maximum, quick=True)
+        if lock:
+            return lock
     try:
-        for rate in seek_rates(frontend, peak, low, high, minimum, maximum):
+        for rate in seek_rates(frontend, peak, low, high, minimum, maximum, again):
             if any(abs(rate - other) <= max(2, rate // 1000) for other in tried):
                 continue
             tried.add(rate)
@@ -677,9 +703,9 @@ def loose_peak(frontend, peak, low, high, minimum, maximum):
     return None
 
 
-def quick_peak(frontend, peak, low, high, minimum, maximum):
+def quick_peak(frontend, peak, low, high, minimum, maximum, locks=()):
     if getattr(getattr(frontend, 'hardware', None), 'loose_seek', False):
-        return loose_peak(frontend, peak, low, high, minimum, maximum)
+        return loose_peak(frontend, peak, low, high, minimum, maximum, locks)
     # Place the first firmware analysis window over the measured crest.
     # The FFT width estimates a search interval. Only the demod supplies SR.
     width = max(4000, min(70000, round(peak.width * 1.6 + 1200)))
@@ -743,12 +769,23 @@ def quick_search(frontend, low, high, minimum, maximum, on_lock, progress):
                 print('SPECTRUM_UNAVAILABLE', start, 'resuming regular search', flush=True)
                 return None
     peaks = quick_candidates(peaks_for_pass(spectra), low, high, minimum, maximum)
-    locks = []
+    locks, missed = [], []
     with ExitStack() as restore:
         restore.callback(frontend.set_property, SCAN_ANALYSIS_BW, frontend.get_property(SCAN_ANALYSIS_BW))
         for index, peak in enumerate(peaks, 1):
             progress('retry', peak.frequency, index, len(peaks))
-            lock = quick_peak(frontend, peak, low, high, minimum, maximum)
+            lock = quick_peak(frontend, peak, low, high, minimum, maximum, locks)
             if lock and remember(locks, lock) and on_lock:
                 on_lock(lock)
+            elif not lock:
+                missed.append(peak)
+        if getattr(getattr(frontend, 'hardware', None), 'loose_seek', False):
+            # A peak tried before its neighbor gave away the rate they share, or
+            # one the seek left out by chance.
+            missed = [peak for peak in missed if peak.width > 2000]
+            for index, peak in enumerate(missed, 1):
+                progress('retry', peak.frequency, index, len(missed))
+                lock = loose_peak(frontend, peak, low, high, minimum, maximum, locks, again=True)
+                if lock and remember(locks, lock) and on_lock:
+                    on_lock(lock)
     return locks
